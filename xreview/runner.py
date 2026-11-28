@@ -54,6 +54,15 @@ OPERATIONS = {
     "finalize": "Finalize {n}",
 }
 GROUP_LIMIT = 15  # more groups than this is held for the developer (D15)
+# Each review type's own prompts, named in full so a test finds them all.
+STEP_TEMPLATES = {
+    "code": {
+        "rebuttal": "code/step3-claude-rebuttal",
+        "response": "code/step4-reviewer-response",
+        "plan": "code/step5-claude-plan",
+        "finalize": "code/finalize",
+    },
+}
 DECIDED_PLAN = "Decided Plan"
 # The repo's own instruction files that go to Session B, which loads no
 # CLAUDE.md itself, when they're tracked at the repo root.
@@ -198,6 +207,7 @@ class Runner:
         # Finishing a dropped operation: no new reviewer calls.
         self.offline = False
         self.state = transcript.read_state(self.review)
+        self.steps = STEP_TEMPLATES[cli.review_type(self.state)]
         self.st = self.load()
 
     # --- state ---------------------------------------------------------------
@@ -222,7 +232,7 @@ class Runner:
         write_atomic(self.review / STATE, json.dumps(self.st, indent=2) + "\n")
 
     def template(self, name: str, **fields: str) -> str:
-        """A template with {base} and {head} filled, plus {name} and any
+        """A template filled for this review's type, plus {name} and any
         fields given. Only templates are filled, never a reviewer's text
         or the developer's words."""
         text = cli.fill(cli.read_template(name), self.state)
@@ -681,20 +691,18 @@ class Runner:
                 self.template("runner/session-b-header"),
                 self.template("runner/first-turn"),
                 *self.repo_instructions(),
-                self.template("code/step3-claude-rebuttal"),
+                self.template(self.steps["rebuttal"]),
                 feedback,
             ),
             "messages/03-rebuttal.md",
         )
         response = self.codex_step(
             "run:codex-response",
-            cli.compose(
-                ["code/step4-reviewer-response"], self.state, rebuttal
-            ),
+            cli.compose([self.steps["response"]], self.state, rebuttal),
             REBUTTAL_SENT,
             CODEX_RESPONSE,
         )
-        parts = [self.template("code/step5-claude-plan"), response]
+        parts = [self.template(self.steps["plan"]), response]
         if alone:
             parts.append(self.template("runner/plan-part4-alone"))
         plan = self.claude_step(
@@ -1258,12 +1266,12 @@ class Runner:
         if held:
             prompt = join(
                 self.template(
-                    "runner/finalize-after-hold", count=str(held["groups"])
+                    "code/finalize-after-hold", count=str(held["groups"])
                 ),
                 words,
             )
         else:
-            prompt = join(self.template("runner/finalize"), words)
+            prompt = join(self.template(self.steps["finalize"]), words)
         out = f"messages/finalize-{op['n']}.md"
         plan = self.claude_step(
             f"finalize-{op['n']}:claude",

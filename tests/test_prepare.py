@@ -19,6 +19,7 @@ import pytest
 from xreview import cli
 
 ROOT = Path(__file__).resolve().parents[1]
+RELEASED = ROOT / "tests" / "fixtures" / "0.3.0"
 BLOCK = cli.simplification_block()
 
 
@@ -31,6 +32,7 @@ def test_creates_state_header_and_summary(repo):
     review = repo.path / ".reviews" / "main"
     state = json.loads((review / "state.json").read_text())
     assert state == {
+        "type": "code",
         "base": repo.base,
         "reviewed_head": repo.head,
         "reviewer_session_id": None,
@@ -315,9 +317,20 @@ def test_name_needed_only_for_placeholders(repo):
     assert result.returncode == 0, result.stderr
     protocol = ROOT / "templates/shared/protocol.md"
     assert result.stdout == protocol.read_text()
-    result = repo.xreview("prompt", "--template", "code/reviewer-prompt-guide")
-    assert result.returncode == 1
-    assert "needs a review name" in result.stderr
+    for template in ("code/reviewer-prompt-guide", "shared/messenger"):
+        result = repo.xreview("prompt", "--template", template)
+        assert result.returncode == 1
+        assert "needs a review name" in result.stderr
+
+
+def test_a_code_review_gets_0_3_0s_messenger(repo):
+    review = repo.prepare()
+    result = repo.xreview(
+        "prompt", review.name, "--template", "shared/messenger"
+    )
+    assert result.returncode == 0, result.stderr
+    released = (RELEASED / "shared/messenger.md").read_text()
+    assert result.stdout == released.rstrip("\n") + "\n"
 
 
 def test_every_template_a_skill_names_exists():

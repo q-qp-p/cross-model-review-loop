@@ -25,6 +25,24 @@ REVIEWS = Path(".reviews")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 BLOCK_MARKER = "Add this block to the prompt verbatim:"
 SHA_LIKE = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{7,40}(?![0-9A-Fa-f])")
+# The words of the shared texts that differ by review type. A code review's
+# are 0.3.0's, word for word.
+WORDS = {
+    "code": {
+        "type": "code",
+        "affected": "the code and behavior",
+        "facts_about": "the code",
+        "after_review": "implement the fixes",
+        "while_running": (
+            "don't edit tracked files or commit. The review covers the code "
+            "as committed, and a change ends it. Implementation starts after "
+            "the Decided Plan, with `/xreview:code-implement <name>`."
+        ),
+        "first_stop": "20 to 30 minutes",
+    },
+}
+# Every placeholder a template can hold that only a review can fill.
+PLACEHOLDERS = {"base", "head", *WORDS["code"]}
 
 
 class CheckFailed(Exception):
@@ -68,9 +86,19 @@ def read_template(name: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def review_type(state: dict) -> str:
+    """ "code" or "spec". A review started on 0.3.0 has no type: it's code."""
+    return state.get("type", "code")
+
+
 def fill(text: str, state: dict) -> str:
-    text = text.replace("{base}", state["base"])
-    return text.replace("{head}", state["reviewed_head"])
+    kind = review_type(state)
+    found = dict(WORDS[kind])
+    if kind == "code":
+        found.update(base=state["base"], head=state["reviewed_head"])
+    for key, value in found.items():
+        text = text.replace("{" + key + "}", value)
+    return text
 
 
 def review_file(review: Path, given: str) -> Path:
@@ -350,13 +378,13 @@ def duration(seconds: float) -> str:
 
 
 def prompt(name: str | None, template: str) -> None:
-    """Print a template for Claude to follow, with {base} and {head} filled."""
+    """Print a template for Claude to follow, filled for the review named."""
     enter_repo()
     text = read_template(template)
-    if "{base}" in text or "{head}" in text:
-        if name is None:
-            raise CheckFailed(f"template {template!r} needs a review name.")
+    if name is not None:
         text = fill(text, transcript.read_state(review_dir(name)))
+    elif any("{" + key + "}" in text for key in PLACEHOLDERS):
+        raise CheckFailed(f"template {template!r} needs a review name.")
     print(text.rstrip("\n"))
 
 

@@ -22,6 +22,8 @@ from xreview import cli
 
 ROOT = Path(__file__).resolve().parents[1]
 XREVIEW = ROOT / "bin" / "xreview"
+# Code review's texts as 0.3.0 sent them, which a code review still sends.
+RELEASED = ROOT / "tests" / "fixtures" / "0.3.0"
 SESSION = "01a11457-66e5-73e3-8c89-991f3b54c198"  # the fake codex's thread
 ANSWERS = {
     "claude": {
@@ -172,7 +174,7 @@ def test_each_message_carries_what_its_step_needs(review):
     review.run()
     state = json.loads((review.path / "state.json").read_text())
     _, rebuttal, plan, _ = review.calls("claude")
-    header = (ROOT / "templates/runner/session-b-header.md").read_text()
+    header = (RELEASED / "runner/session-b-header.md").read_text()
     assert rebuttal["prompt"].startswith(header.rstrip("\n") + "\n\n")
     assert (
         f"First read `.reviews/{review.name}/claude-handoff.md` and "
@@ -191,6 +193,20 @@ def test_each_message_carries_what_its_step_needs(review):
     assert second["argv"][:3] == ["exec", "resume", SESSION]
 
 
+def test_a_review_started_on_0_3_0_runs_as_code(review):
+    path = review.path / "state.json"
+    state = json.loads(path.read_text())
+    del state["type"]
+    path.write_text(json.dumps(state))
+    result = review.run()
+    assert result.returncode == 0, result.stderr
+    header = (RELEASED / "runner/session-b-header.md").read_text()
+    rebuttal = review.calls("claude")[1]["prompt"]
+    assert rebuttal.startswith(header.rstrip("\n") + "\n\n")
+    step3 = cli.fill(cli.read_template("code/step3-claude-rebuttal"), state)
+    assert step3.rstrip("\n") in rebuttal
+
+
 def test_session_b_gets_the_repos_own_instruction_files(repo):
     repo.commit("CLAUDE.md", "Use tabs.\n```sh\nmake test\n```\n", "Add rules")
     (repo.path / "docs").mkdir()
@@ -203,7 +219,7 @@ def test_session_b_gets_the_repos_own_instruction_files(repo):
     result = review.run()
     assert result.returncode == 0, result.stderr
     rebuttal = review.calls("claude")[1]["prompt"]
-    template = (ROOT / "templates/runner/repo-instructions.md").read_text()
+    template = (RELEASED / "runner/repo-instructions.md").read_text()
     intro = template.split("{files}")[0].rstrip("\n")
     shown = "`CLAUDE.md`:\n\n````\nUse tabs.\n```sh\nmake test\n```\n````"
     assert intro + "\n\n" + shown + "\n\n" in rebuttal
@@ -1028,10 +1044,10 @@ def test_rank_describes_new_decisions_then_ranks_them_blind(stopped):
     result = ask(stopped, "rank", 1, words, **env)
     assert result.returncode == 0, result.stderr
     describe = claude_call(stopped, "new-decision-r2")
-    assert (
-        "under the heading `### Decision 3: <title>`" in (describe["prompt"])
+    template = (RELEASED / "runner/new-decision.md").read_text()
+    assert describe["prompt"] == (
+        template.replace("{next}", "3").rstrip("\n") + f"\n\n{words}\n"
     )
-    assert describe["prompt"].endswith(words + "\n")
     sent = stopped.calls("codex")[-1]["stdin"]
     assert sent.endswith(
         "### Decision 3: Naming\nFAKE-NEW-DESCRIPTION\n\n"
@@ -1092,7 +1108,7 @@ def test_finalize_records_the_plan_and_a_later_finalize_replaces_it(
         f"/xreview:code-implement {stopped.name}.\n"
     )
     finalize = claude_call(stopped, "finalize-1")
-    template = (ROOT / "templates/runner/finalize.md").read_text()
+    template = (RELEASED / "runner/finalize.md").read_text()
     assert finalize["prompt"] == (
         template.rstrip("\n") + "\n\nTake option 1 everywhere.\n"
     )
@@ -1119,10 +1135,10 @@ def test_a_plan_over_15_groups_is_held_until_the_developer_chooses(stopped):
     result = ask(stopped, "finalize", 2, "1, proceed", **env)
     assert result.returncode == 0, result.stderr
     after = claude_call(stopped, "finalize-2")
-    assert after["prompt"].startswith(
-        "Your last Decided Plan has 16 groups, more than 15"
+    template = (RELEASED / "runner/finalize-after-hold.md").read_text()
+    assert after["prompt"] == (
+        template.replace("{count}", "16").rstrip("\n") + "\n\n1, proceed\n"
     )
-    assert after["prompt"].endswith("The developer's answer:\n\n1, proceed\n")
     decided = stopped.path / "decided-plan.md"
     assert decided.read_text() == plan_with(16)
     assert stopped.headings().count("Decided Plan") == 1

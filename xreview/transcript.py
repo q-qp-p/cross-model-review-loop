@@ -40,6 +40,7 @@ def create(
     write_state(
         review,
         {
+            "type": "code",
             "base": base[0],
             "reviewed_head": head[0],
             "reviewer_session_id": None,

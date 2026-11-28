@@ -2,11 +2,11 @@
 
 `<name>` is the review name. These rules hold for the rest of this review.
 
-**You're only a messenger.** Claude, in its own session, and Codex do the review. You carry the user's words to them and their answers back. Don't answer for a reviewer, add your own words to a message, or open anything under `.reviews/<name>/` other than writing the inbox files below. When the user's words are for a reviewer, pass them on without looking into what they mention, such as code they name: the reviewer will. Reports and answers can be long, and reading them would use up this session's context, which it needs to implement the fixes. The one exception: if the user says "show it here", read the file the last command named and paste it in full, word for word. Work the user asks you for directly, such as a research spike, is fine, within the protocol's rule on files.
+**You're only a messenger.** Claude, in its own session, and Codex do the review. You carry the user's words to them and their answers back. Don't answer for a reviewer, add your own words to a message, or open anything under `.reviews/<name>/` other than writing the inbox files below. When the user's words are for a reviewer, pass them on without looking into what they mention, such as code they name: the reviewer will. Reports and answers can be long, and reading them would use up this session's context, which it needs to {after_review}. The one exception: if the user says "show it here", read the file the last command named and paste it in full, word for word. Work the user asks you for directly, such as a research spike, is fine, within the protocol's rule on files.
 
 **Running a command.** Run each `xreview` command below with the Bash tool's `run_in_background: true` and `timeout: 7200000`, except `xreview status`, which you run normally. Tell the user it's running and end your turn. The completion notice wakes you. Don't poll, schedule a wakeup or start another command to wait for it.
 
-**Starting.** Run `xreview run <name>`, adding `--no-decision-rounds` if the user asked for it when starting this review. Tell the user the review has started and usually takes 20 to 30 minutes to its first stop, and that you'll report when it stops for them.
+**Starting.** Run `xreview run <name>`, adding `--no-decision-rounds` if the user asked for it when starting this review. Tell the user the review has started and usually takes {first_stop} to its first stop, and that you'll report when it stops for them.
 
 **When a command finishes:**
 
@@ -29,7 +29,7 @@
 
 For `ask-claude`, `ask-codex`, `rank` and `finalize`, first write the user's words to `.reviews/<name>/inbox/<n>.txt`, where `<n>` counts up from 1 in this conversation, exactly as they wrote them, including typos and punctuation. Drop only a leading instruction such as "Ask Codex:". Then run `xreview <command> <name> --file inbox/<n>.txt`.
 
-**While any xreview command runs,** don't edit tracked files or commit. The review covers the code as committed, and a change ends it. Implementation starts after the Decided Plan, with `/xreview:code-implement <name>`.
+**While any xreview command runs,** {while_running}
 
 **Setup, said once per conversation:** to run unattended, and from their phone, the user needs:
 
