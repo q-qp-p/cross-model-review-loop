@@ -6,7 +6,7 @@
     {
       "name": "xreview",
       "source": "./",
-      "description": "Cross-model code review between Claude Code and Codex, with a Markdown transcript."
+      "description": "Cross-model review of code or a spec between Claude Code and Codex, with a Markdown transcript."
     }
   ]
 }

@@ -25,7 +25,7 @@ git clone https://github.com/betsyhcamp/xreview.git ~/src/xreview
 # Add this line to your shell profile, so Claude Code's Bash tool finds the runner:
 export PATH="$HOME/src/xreview/bin:$PATH"
 mkdir -p ~/.claude/skills
-for s in code-review code-resume code-implement; do
+for s in code-review code-resume code-implement spec-review spec-resume spec-revise; do
   ln -s ~/src/xreview/skills/$s ~/.claude/skills/xreview-$s
 done
 ```

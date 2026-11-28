@@ -4,7 +4,8 @@
 
 ```text
 .reviews/<name>/
-├── state.json              # base, reviewed head, Codex session ID
+├── state.json              # review type, base or spec, branch, reviewed head, Codex session ID
+├── spec-reviewed.md        # a spec review's copy of the spec, saved at the start
 ├── run-state.json          # the runner's steps, decisions and stops
 ├── reviewer-prompt.md      # written by Session A
 ├── claude-handoff.md       # written by Session A
@@ -19,6 +20,7 @@
 
 - `.reviews/` is added to `.git/info/exclude`, so nothing is committed and nothing in your repository changes.
 - `<name>` is the branch name with `/` replaced by `-`, or `review-<short sha>` on a detached HEAD. A second review of the same branch gets `-2`, then `-3`. Apart from `/`, a branch name with characters other than letters, digits, `.`, `_` and `-` is refused.
+- A spec review is named after the spec's file, without its extension, with `spec-` in front unless the name starts with "spec". Characters other than letters, digits, `.`, `_` and `-` become `-`.
 - `runs/` keeps each call's raw output for diagnosing failures. A Session B call's folder also holds the `settings.json` it ran with. The transcript holds only each reviewer's final answer to each message.
 - `run.lock` exists while an `xreview` command is working on the review.
 
@@ -36,6 +38,7 @@ Session A runs these for you. Each one except `status` takes `--retry-uncertain`
 | Command | What it does |
 |---|---|
 | `xreview prepare <base>` | Checks git and creates the review folder |
+| `xreview prepare --spec <path>` | Checks git, saves a copy of the spec and creates the review folder |
 | `xreview check <name>` | Checks the tree and the reviewer prompt |
 | `xreview run <name> [--no-decision-rounds] [--claude-model <model>] [--claude-effort <level>]` | Starts the review, or picks it up where it stopped |
 | `xreview status <name>` | Shows where the review stands |
