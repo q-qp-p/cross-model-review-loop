@@ -10,6 +10,7 @@ import re
 
 STATE = "state.json"
 TRANSCRIPT = "transcript.md"
+SPEC_COPY = "spec-reviewed.md"  # the spec as reviewed, saved at prepare
 
 
 def now() -> str:
@@ -26,33 +27,20 @@ def write_state(review: Path, state: dict) -> None:
     )
 
 
-def create(
-    review: Path,
-    name: str,
-    reviewer: str,
-    base: tuple[str, str],
-    head: tuple[str, str],
-) -> None:
-    """Write state.json and the transcript header.
-
-    base and head are (sha, subject) pairs.
-    """
-    write_state(
-        review,
-        {
-            "type": "code",
-            "base": base[0],
-            "reviewed_head": head[0],
-            "reviewer_session_id": None,
-        },
-    )
+def create(review: Path, reviewer: str, state: dict, lines: list[str]) -> None:
+    """Write state.json and the transcript header; lines follow the Reviewer
+    line."""
+    write_state(review, {**state, "reviewer_session_id": None})
+    header = [
+        f"Review type: {state['type']}",
+        f"Reviewer: {reviewer}",
+        *lines,
+        f"Started: {now()}",
+    ]
     (review / TRANSCRIPT).write_text(
-        f"# Review transcript — {name}\n\n"
-        "- Review type: code\n"
-        f"- Reviewer: {reviewer}\n"
-        f"- Base: {base[0]} — {base[1]}\n"
-        f"- Reviewed head: {head[0]} — {head[1]}\n"
-        f"- Started: {now()}\n\n---\n\n",
+        f"# Review transcript — {review.name}\n\n"
+        + "".join(f"- {line}\n" for line in header)
+        + "\n---\n\n",
         encoding="utf-8",
     )
 

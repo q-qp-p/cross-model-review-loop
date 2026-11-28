@@ -14,6 +14,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
@@ -73,7 +74,7 @@ def review_dir(name: str) -> Path:
     if not NAME.fullmatch(name) or not (review / transcript.STATE).is_file():
         raise CheckFailed(
             f"no review named {name!r} in {REVIEWS}/; run "
-            "/xreview:code-review first."
+            "/xreview:code-review or /xreview:spec-review first."
         )
     return review
 
@@ -121,16 +122,48 @@ def head() -> str:
     return git_out("rev-parse", "HEAD").strip()
 
 
-def uncommitted() -> str:
+def branch() -> str | None:
+    """The current branch, or None on a detached HEAD."""
+    found = git("symbolic-ref", "--quiet", "--short", "HEAD")
+    return found.stdout.strip() if found.returncode == 0 else None
+
+
+def tracked(spec: Path) -> str | None:
+    """The spec's path in this repo if the index has it (a staged spec
+    counts), or None. Run from the repo root."""
+    root = Path.cwd().resolve()
+    if not spec.is_relative_to(root):
+        return None
+    path = str(spec.relative_to(root))
+    listed = git_out("ls-files", "-z", "--", f":(literal){path}")
+    return path if path in listed.split("\0") else None
+
+
+def uncommitted(spec: Path | None = None) -> str:
     """The `git status` lines of tracked files with uncommitted changes (D7),
-    or "" if there are none. Untracked files are ignored."""
-    return git_out("status", "--porcelain", "--untracked-files=no").rstrip()
+    or "" if there are none. Untracked files are ignored, and so is a spec
+    this repo tracks: the spec check covers it."""
+    args = ["status", "--porcelain", "--untracked-files=no"]
+    path = tracked(spec) if spec else None
+    if path:
+        args += ["--", ".", f":(exclude,literal){path}"]
+    return git_out(*args).rstrip()
+
+
+def refuse_uncommitted(spec: Path | None = None) -> None:
+    changes = uncommitted(spec)
+    if changes:
+        raise CheckFailed(
+            "uncommitted changes to tracked files; commit or stash them "
+            f"first:\n{changes}"
+        )
 
 
 # --- prepare ----------------------------------------------------------------
 
 
-def prepare(base: str, name: str | None) -> None:
+def prepare(base: str | None, spec: str | None, name: str | None) -> None:
+    """Start a code review of the commits after base, or a review of spec."""
     try:
         reviewer = f"{codex.DISPLAY_NAME} ({codex.version()})"
     except codex.CallFailed as exc:
@@ -141,32 +174,12 @@ def prepare(base: str, name: str | None) -> None:
     claude_path, found_by = claude.locate()
     if not claude_path:
         raise CheckFailed(claude.SETUP)
+    path = spec_path(spec) if spec is not None else None
     enter_repo()
-    resolved = git("rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
-    if resolved.returncode != 0:
-        raise CheckFailed(f"{base!r} is not a commit.")
-    base_sha = resolved.stdout.strip()
-    if git("merge-base", "--is-ancestor", base_sha, "HEAD").returncode != 0:
-        raise CheckFailed(f"{base} is not an ancestor of HEAD.")
-    if int(git_out("rev-list", "--count", f"{base_sha}..HEAD")) == 0:
-        raise CheckFailed(f"there are no commits after {base}.")
-    changes = uncommitted()
-    if changes:
-        raise CheckFailed(
-            "uncommitted changes to tracked files; commit or stash them "
-            f"first:\n{changes}"
-        )
-
-    name = unused_name(name or default_name())
-    exclude_reviews()
-    review = REVIEWS / name
-    review.mkdir(parents=True)
-    (review / "messages").mkdir()
-    head_sha = head()
-    base_commit = (base_sha, subject(base_sha))
-    head_commit = (head_sha, subject(head_sha))
-    transcript.create(review, name, reviewer, base_commit, head_commit)
-    print_summary(name, review, base_commit, head_commit)
+    if path:
+        prepare_spec(path, name, reviewer)
+    else:
+        prepare_code(base, name, reviewer)
     if found_by == "fallback":
         print(
             "\n**Note:** `claude` isn't on your PATH, so the review's Claude "
@@ -175,12 +188,108 @@ def prepare(base: str, name: str | None) -> None:
         )
 
 
+def new_review(name: str) -> Path:
+    exclude_reviews()
+    review = REVIEWS / name
+    review.mkdir(parents=True)
+    (review / "messages").mkdir()
+    return review
+
+
+def prepare_code(base: str, name: str | None, reviewer: str) -> None:
+    resolved = git("rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
+    if resolved.returncode != 0:
+        raise CheckFailed(f"{base!r} is not a commit.")
+    base_sha = resolved.stdout.strip()
+    if git("merge-base", "--is-ancestor", base_sha, "HEAD").returncode != 0:
+        raise CheckFailed(f"{base} is not an ancestor of HEAD.")
+    if int(git_out("rev-list", "--count", f"{base_sha}..HEAD")) == 0:
+        raise CheckFailed(f"there are no commits after {base}.")
+    refuse_uncommitted()
+
+    review = new_review(unused_name(name or default_name()))
+    head_sha = head()
+    base_commit = (base_sha, subject(base_sha))
+    head_commit = (head_sha, subject(head_sha))
+    transcript.create(
+        review,
+        reviewer,
+        {"type": "code", "base": base_sha, "reviewed_head": head_sha},
+        [
+            f"Base: {base_sha} — {base_commit[1]}",
+            f"Reviewed head: {head_sha} — {head_commit[1]}",
+        ],
+    )
+    print_summary(review, base_commit, head_commit)
+
+
+def spec_path(given: str) -> Path:
+    """The spec's full path, from the folder the command ran from. A leading
+    ~ is expanded here, because the skill quotes the path for the shell."""
+    path = (Path.cwd() / os.path.expanduser(given)).resolve()
+    if not path.exists():
+        raise CheckFailed(f"no spec at `{path}`.")
+    if path.is_dir():
+        raise CheckFailed(f"{path} is a folder; give the spec's file.")
+    return path
+
+
+def spec_name(spec: Path) -> str:
+    """The spec's file name without its extension, with "spec-" in front
+    unless it starts with "spec"."""
+    stem = re.sub(r"[^A-Za-z0-9._-]", "-", spec.stem)
+    return stem if stem.lower().startswith("spec") else f"spec-{stem}"
+
+
+def place(spec: Path) -> str:
+    if tracked(spec):
+        return "tracked in this repo"
+    if spec.is_relative_to(Path.cwd().resolve()):
+        return "untracked in this repo"
+    return "outside this repo"
+
+
+def prepare_spec(spec: Path, name: str | None, reviewer: str) -> None:
+    if spec.is_relative_to((Path.cwd() / REVIEWS).resolve()):
+        raise CheckFailed(
+            f"{spec} is inside .reviews/, where xreview keeps its own files. "
+            "Give the path of the spec itself."
+        )
+    refuse_uncommitted(spec)
+
+    review = new_review(unused_name(name or spec_name(spec)))
+    shutil.copyfile(spec, review / transcript.SPEC_COPY)
+    head_sha, where, on = head(), place(spec), branch()
+    head_commit = (head_sha, subject(head_sha))
+    state = {
+        "type": "spec",
+        "spec": str(spec),
+        "branch": on,
+        "reviewed_head": head_sha,
+    }
+    transcript.create(
+        review,
+        reviewer,
+        state,
+        [
+            f"Spec: {spec} — {where}",
+            f"Branch: {on or 'none, detached HEAD'}",
+            f"Reviewed head: {head_sha} — {head_commit[1]}",
+        ],
+    )
+    print(f"## xreview spec review `{review.name}`\n")
+    print(f"- Folder: `{review}/`")
+    print(f"- Spec: `{spec}`, {where}")
+    print(f"- Branch: {f'`{on}`' if on else 'none, detached HEAD'}")
+    print(f"- Reviewed head: `{head_sha[:7]}` {head_commit[1]}")
+
+
 def default_name() -> str:
     """The branch name with / replaced by -; review-<shortsha> if detached."""
-    branch = git("symbolic-ref", "--quiet", "--short", "HEAD")
-    if branch.returncode != 0:
+    on = branch()
+    if on is None:
         return "review-" + git_out("rev-parse", "--short", "HEAD").strip()
-    return branch.stdout.strip().replace("/", "-")
+    return on.replace("/", "-")
 
 
 def unused_name(name: str) -> str:
@@ -211,13 +320,13 @@ def exclude_reviews() -> None:
 
 
 def print_summary(
-    name: str, review: Path, base: tuple[str, str], head: tuple[str, str]
+    review: Path, base: tuple[str, str], head: tuple[str, str]
 ) -> None:
     span = f"{base[0]}..{head[0]}"
     commits = git_out("log", "--oneline", span).rstrip("\n")
     files = git_out("diff", "--name-status", span).rstrip("\n")
     untracked = git_out("ls-files", "--others", "--exclude-standard")
-    print(f"## xreview review `{name}`\n")
+    print(f"## xreview review `{review.name}`\n")
     print(f"- Folder: `{review}/`")
     print(f"- Base: `{base[0][:7]}` {base[1]}")
     print(f"- Reviewed head: `{head[0][:7]}` {head[1]}\n")
@@ -417,10 +526,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("prepare", help="check git, create the review folder")
-    p.add_argument("base", help="base commit; the review covers <base>..HEAD")
-    p.add_argument("--name", help="review name (default: the branch name)")
-    p.set_defaults(run=lambda a: prepare(a.base, a.name))
+    p = preparer = sub.add_parser(
+        "prepare", help="check git, create the review folder"
+    )
+    p.add_argument(
+        "base", nargs="?", help="base commit; the review covers <base>..HEAD"
+    )
+    p.add_argument(
+        "--spec", help="the spec to review, instead of a base commit"
+    )
+    p.add_argument(
+        "--name",
+        help="review name (default: the branch name, or the spec's file name)",
+    )
+    p.set_defaults(run=lambda a: prepare(a.base, a.spec, a.name))
 
     p = sub.add_parser("check", help="run the tree check and the prompt check")
     p.add_argument("name")
@@ -510,6 +629,10 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(run=lambda a: append(a.name, a.heading, a.file))
 
     args = parser.parse_args(argv)
+    if args.command == "prepare" and (args.base is None) == (
+        args.spec is None
+    ):
+        preparer.error("give either a base commit or --spec <path>.")
     try:
         args.run(args)
     except CheckFailed as exc:
