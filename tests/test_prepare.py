@@ -721,7 +721,7 @@ def test_every_template_the_runner_names_exists():
     for module in ("runner.py", "status.py"):
         text = (ROOT / "xreview" / module).read_text()
         names.update(
-            re.findall(r'"((?:code|shared|runner)/[a-z0-9-]+)"', text)
+            re.findall(r'"((?:code|spec|shared|runner)/[a-z0-9-]+)"', text)
         )
     assert len(names) >= 15, names
     for name in sorted(names):

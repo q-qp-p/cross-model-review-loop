@@ -62,6 +62,12 @@ STEP_TEMPLATES = {
         "plan": "code/step5-claude-plan",
         "finalize": "code/finalize",
     },
+    "spec": {
+        "rebuttal": "spec/step3-claude-rebuttal",
+        "response": "spec/step4-reviewer-response",
+        "plan": "spec/step5-claude-plan",
+        "finalize": "spec/finalize",
+    },
 }
 DECIDED_PLAN = "Decided Plan"
 # The repo's own instruction files that go to Session B, which loads no
@@ -94,15 +100,23 @@ def listing(numbers: list[int]) -> str:
     return f"{plural} {and_list(numbers)}"
 
 
-def groups(plan: str) -> int:
-    """The `### Group` headings under Implement now."""
-    start = re.search(r"^## Implement now.*$", plan, re.M)
+def counted(plan: str, section: str, heading: str) -> int:
+    """The `### <heading>` headings under the plan's `## <section>`."""
+    start = re.search(rf"^## {section}.*$", plan, re.M)
     if not start:
         return 0
     rest = plan[start.end() :]
     end = re.search(r"^## ", rest, re.M)
-    section = rest[: end.start()] if end else rest
-    return len(re.findall(r"^### Group\b", section, re.M))
+    found = rest[: end.start()] if end else rest
+    return len(re.findall(rf"^### {heading}\b", found, re.M))
+
+
+def groups(plan: str) -> int:
+    return counted(plan, "Implement now", "Group")
+
+
+def edits(plan: str) -> int:
+    return counted(plan, "Revise now", "Edit")
 
 
 def join(*parts: str) -> str:
@@ -207,7 +221,8 @@ class Runner:
         # Finishing a dropped operation: no new reviewer calls.
         self.offline = False
         self.state = transcript.read_state(self.review)
-        self.steps = STEP_TEMPLATES[cli.review_type(self.state)]
+        self.kind = cli.review_type(self.state)
+        self.steps = STEP_TEMPLATES[self.kind]
         self.st = self.load()
 
     # --- state ---------------------------------------------------------------
@@ -242,15 +257,18 @@ class Runner:
 
     def shared_paths(self) -> list[Path]:
         """Paths Session B may read even where other agents' records are
-        blocked: the absolute paths the handoff names, and those named in
-        the developer's words so far. Naming a file shares it."""
+        blocked: a spec review's spec, the absolute paths the handoff names,
+        and those named in the developer's words so far. Naming a file
+        shares it."""
+        found: list[Path] = []
+        if self.kind == "spec":
+            found.append(Path(self.state["spec"]))
         texts = []
         handoff = self.review / "claude-handoff.md"
         if handoff.exists():
             texts.append(handoff.read_text(encoding="utf-8"))
         for words in sorted((self.review / "messages").glob("*-words.md")):
             texts.append(words.read_text(encoding="utf-8"))
-        found: list[Path] = []
         for text in texts:
             for match in NAMED_PATH.findall(text):
                 path = Path(os.path.expanduser(match.rstrip(".,:;!?")))
@@ -1258,9 +1276,10 @@ class Runner:
 
     def finalize(self, op: dict) -> None:
         """A numbered Finalize turn. Its plan replaces decided-plan.md, and
-        every version stays in the transcript, unless it has more than 15
-        groups: then it's held as a draft for the developer to choose
-        what to do, and their answer goes to the next Finalize."""
+        every version stays in the transcript, unless a code review's plan
+        has more than 15 groups: then it's held as a draft for the
+        developer to choose what to do, and their answer goes to the next
+        Finalize."""
         words = self.path(op["words"]).read_text(encoding="utf-8")
         held = self.st["held"]
         if held:
@@ -1289,11 +1308,9 @@ class Runner:
                     "again to ask Claude for the plan."
                 )
             plan = self.path(held["file"]).read_text(encoding="utf-8")
-        else:
-            count = groups(plan)
-            if count > GROUP_LIMIT:
-                self.hold(op, out, count)
-                return
+        elif self.kind == "code" and groups(plan) > GROUP_LIMIT:
+            self.hold(op, out, groups(plan))
+            return
         self.record_plan(plan)
 
     def hold(self, op: dict, draft: str, count: int) -> None:
@@ -1323,6 +1340,14 @@ class Runner:
         )
         self.st["held"] = None
         self.save()
+        if self.kind == "spec":
+            count = edits(plan)
+            print(
+                f"Decided plan: {Path.cwd() / path} ({count} "
+                f"edit{'' if count == 1 else 's'}). To revise the spec, run "
+                f"/xreview:spec-revise {self.name}."
+            )
+            return
         print(
             f"Decided plan: {Path.cwd() / path} ({groups(plan)} groups). "
             f"To implement it, run /xreview:code-implement {self.name}."
