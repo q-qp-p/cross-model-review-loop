@@ -470,6 +470,137 @@ def test_missing_prompt_fails(repo, review):
     assert "reviewer-prompt.md is missing" in result.stderr
 
 
+# --- check, spec reviews ---------------------------------------------------
+
+
+@pytest.fixture
+def spec_review(repo) -> tuple[Path, Path]:
+    spec = place_spec(repo, "outside").resolve()
+    review = repo.prepare_spec(spec)
+    repo.write_spec_prompt(review, f"`{spec}`")
+    return review, spec
+
+
+def test_a_spec_review_with_a_valid_prompt_passes(repo, spec_review):
+    review, _ = spec_review
+    assert "branch `main`" not in (review / "reviewer-prompt.md").read_text()
+    result = check(repo, review)
+    assert (result.returncode, result.stdout) == (0, "ok\n"), result.stderr
+
+
+@pytest.mark.parametrize("missing", range(4))
+def test_each_missing_section_fails_and_is_named(repo, spec_review, missing):
+    review, spec = spec_review
+    sections = cli.spec_sections()
+    name = sections.pop(missing).split(".", 1)[0]
+    repo.write_spec_prompt(review, f"`{spec}`", sections)
+    result = check(repo, review)
+    assert result.returncode == 1
+    assert (
+        f"doesn't contain the {name} section word for word." in result.stderr
+    )
+    assert result.stderr.count("section word for word") == 1
+
+
+@pytest.mark.parametrize("quoted", [False, True], ids=["reflowed", "quoted"])
+def test_spec_prompt_check_accepts_reflowed_and_quoted_sections(
+    repo, spec_review, quoted
+):
+    review, spec = spec_review
+    sections = [
+        textwrap.fill(" ".join(s.split()), 60) for s in cli.spec_sections()
+    ]
+    if quoted:
+        sections = [
+            "\n".join("> " + line for line in s.splitlines()) for s in sections
+        ]
+    repo.write_spec_prompt(review, f"`{spec}`", sections)
+    result = check(repo, review)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "named, whole",
+    [
+        ("`{spec}`", True),
+        ("at {spec}.", True),
+        ("{spec}.bak", False),
+        ("{spec}-old", False),
+        ("/elsewhere{spec}", False),
+        ("retry.md", False),
+    ],
+)
+def test_spec_prompt_check_needs_the_specs_whole_path(
+    repo, spec_review, named, whole
+):
+    review, spec = spec_review
+    repo.write_spec_prompt(review, named.format(spec=spec))
+    result = check(repo, review)
+    assert (result.returncode == 0) == whole, result.stderr
+    if not whole:
+        assert f"doesn't give the spec's full path, `{spec}`." in result.stderr
+
+
+def test_spec_prompt_check_takes_a_path_with_spaces(repo):
+    spec = place_spec(repo, "tracked, spaces").resolve()
+    review = repo.prepare_spec(spec)
+    repo.write_spec_prompt(review, f"`{spec}`")
+    assert check(repo, review).returncode == 0
+
+
+@pytest.mark.parametrize("change", ["edited", "deleted"])
+def test_a_changed_or_deleted_spec_fails_until_its_copied_back(
+    repo, spec_review, change
+):
+    review, spec = spec_review
+    if change == "edited":
+        spec.write_text("Changed.\n")
+    else:
+        spec.unlink()
+    result = check(repo, review)
+    assert result.returncode == 1
+    copy = f".reviews/{review.name}/spec-reviewed.md"
+    assert (
+        f"The spec has changed since the review started: `{spec}`. This "
+        f"review covers the version in `{copy}`. To keep this review, copy "
+        f"that file back to `{spec}`. To review the new version instead, run "
+        "/xreview:spec-review again in the session that wrote the spec."
+    ) in result.stderr
+    shutil.copyfile(review / "spec-reviewed.md", spec)
+    assert check(repo, review).returncode == 0
+
+
+def test_a_tracked_specs_own_edits_pass_even_once_staged(repo):
+    spec = place_spec(repo, "tracked, spaces").resolve()
+    review = repo.prepare_spec(spec)
+    repo.write_spec_prompt(review, f"`{spec}`")
+    assert check(repo, review).returncode == 0
+    repo.git("add", str(spec))
+    result = check(repo, review)
+    assert result.returncode == 0, result.stderr
+
+
+def test_head_or_another_tracked_file_changing_fails_a_spec_review(
+    repo, spec_review
+):
+    review, _ = spec_review
+    (repo.path / "a.txt").write_text("edited\n")
+    result = check(repo, review)
+    assert result.returncode == 1
+    assert "a.txt" in result.stderr
+    assert "stash them to keep this review" in result.stderr
+    repo.git("checkout", "--", "a.txt")
+    later = repo.commit("c.txt", "new\n", "Later commit")
+    result = check(repo, review)
+    assert result.returncode == 1
+    assert (
+        f"HEAD has moved since prepare (reviewed {repo.head[:7]}, now "
+        f"{later[:7]}). This review reads the code at {repo.head[:7]} only. "
+        "To review the spec against the new commits, run /xreview:spec-review "
+        "again in the session that wrote the spec."
+    ) in result.stderr
+
+
 @pytest.mark.usefixtures("review")
 @pytest.mark.parametrize("name", ["nosuch", "../.."])
 def test_unknown_review_is_refused(repo, name):

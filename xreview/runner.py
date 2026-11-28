@@ -441,7 +441,7 @@ class Runner:
             return self.codex_accept(self.st["steps"][key], *found)
         if self.offline:
             raise NeedsCall(received)
-        problems = cli.tree_problems(self.state)
+        problems = cli.tree_problems(self.review, self.state)
         if problems:
             raise cli.CheckFailed("\n".join(problems))
         if resend:
@@ -526,7 +526,7 @@ class Runner:
             return self.claude_accept(self.st["steps"][key], found)
         if self.offline:
             raise NeedsCall(label)
-        problems = cli.tree_problems(self.state)
+        problems = cli.tree_problems(self.review, self.state)
         if problems:
             raise cli.CheckFailed("\n".join(problems))
         first = not self.st["claude_started"]
@@ -594,7 +594,7 @@ class Runner:
     def check_tree(self, rec: dict, run_dir: Path, who: str) -> None:
         """The tree check after a call: an answer given while HEAD moved or
         a tracked file changed is rejected, as a known failure."""
-        changed = cli.tree_changes(self.state)
+        changed = cli.tree_changes(self.review, self.state)
         if changed:
             rec["status"] = FAILED
             self.save()
@@ -605,7 +605,7 @@ class Runner:
     def fail(
         self, rec: dict, run_dir: Path, error: Exception, who: str
     ) -> None:
-        changed = cli.tree_changes(self.state)
+        changed = cli.tree_changes(self.review, self.state)
         uncertain = isinstance(error, procs.CallUncertain)
         rec["status"] = UNCERTAIN if uncertain else FAILED
         self.save()
@@ -671,9 +671,9 @@ class Runner:
             self.save()
         alone = self.st.get("no_decision_rounds", False)
         if not self.st["steps"].get("run:codex-review"):
-            problems = cli.tree_problems(self.state) + cli.prompt_problems(
+            problems = cli.tree_problems(
                 self.review, self.state
-            )
+            ) + cli.prompt_problems(self.review, self.state)
             if problems:
                 raise cli.CheckFailed("\n".join(problems))
         self.setup_check()

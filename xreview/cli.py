@@ -25,6 +25,8 @@ TEMPLATES = Path(__file__).resolve().parents[1] / "templates"
 REVIEWS = Path(".reviews")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 BLOCK_MARKER = "Add this block to the prompt verbatim:"
+SECTIONS_START = "Then include these sections verbatim in the prompt:"
+SECTIONS_END = "Two things to avoid:"
 SHA_LIKE = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{7,40}(?![0-9A-Fa-f])")
 # The words of the shared texts that differ by review type. A code review's
 # are 0.3.0's, word for word.
@@ -366,26 +368,58 @@ def check(name: str) -> None:
     enter_repo()
     review = review_dir(name)
     state = transcript.read_state(review)
-    problems = tree_problems(state) + prompt_problems(review, state)
+    problems = tree_problems(review, state) + prompt_problems(review, state)
     if problems:
         raise CheckFailed("\n".join(problems))
     print("ok")
 
 
-def tree_problems(state: dict) -> list[str]:
+def frozen_spec(state: dict) -> Path | None:
+    return Path(state["spec"]) if review_type(state) == "spec" else None
+
+
+def spec_changed(review: Path, state: dict) -> str | None:
+    """The spec check: what to do if the spec differs from the copy saved
+    at prepare or is gone, else None."""
+    spec = frozen_spec(state)
+    if spec is None:
+        return None
+    copy = review / transcript.SPEC_COPY
+    try:
+        if spec.read_bytes() == copy.read_bytes():
+            return None
+    except OSError:
+        pass
+    return (
+        f"The spec has changed since the review started: `{spec}`. This "
+        f"review covers the version in `{copy}`. To keep this review, copy "
+        f"that file back to `{spec}`. To review the new version instead, run "
+        "/xreview:spec-review again in the session that wrote the spec."
+    )
+
+
+def tree_problems(review: Path, state: dict) -> list[str]:
     """The tree check (§8.4) on an existing review: HEAD is still the
-    reviewed head, and tracked files are clean. Each problem says what to
-    do about it."""
+    reviewed head, tracked files are clean, and a spec is unchanged. Each
+    problem says what to do about it."""
     problems = []
     reviewed, now = state["reviewed_head"], head()
-    if now != reviewed:
+    if now != reviewed and review_type(state) == "spec":
+        problems.append(
+            f"HEAD has moved since prepare (reviewed {reviewed[:7]}, now "
+            f"{now[:7]}). This review reads the code at {reviewed[:7]} only. "
+            "To review the spec against the new commits, run "
+            "/xreview:spec-review again in the session that wrote the spec."
+        )
+    elif now != reviewed:
         problems.append(
             f"HEAD has moved since prepare (reviewed {reviewed[:7]}, now "
             f"{now[:7]}). This review covers {reviewed[:7]} only. To review "
             "the new commits, run /xreview:code-review again in the session "
             "that wrote the code."
         )
-    changes = uncommitted()
+    problems += filter(None, [spec_changed(review, state)])
+    changes = uncommitted(frozen_spec(state))
     if changes:
         problems.append(
             "uncommitted changes to tracked files; stash them to keep this "
@@ -394,16 +428,19 @@ def tree_problems(state: dict) -> list[str]:
     return problems
 
 
-def tree_changes(state: dict) -> list[str]:
+def tree_changes(review: Path, state: dict) -> list[str]:
     """What changed during a reviewer call (D21), with no remedy: the change
-    may be the reviewer's, so committing it would be wrong."""
+    may be the reviewer's, so committing it would be wrong. A changed spec
+    gets the spec check's own message, since copying it back is right
+    either way."""
     changes = []
     reviewed, now = state["reviewed_head"], head()
     if now != reviewed:
         changes.append(
             f"HEAD moved during the call (was {reviewed[:7]}, now {now[:7]})."
         )
-    lines = uncommitted()
+    changes += filter(None, [spec_changed(review, state)])
+    lines = uncommitted(frozen_spec(state))
     if lines:
         changes.append(f"Tracked files changed during the call:\n{lines}")
     return changes
@@ -416,6 +453,8 @@ def prompt_problems(review: Path, state: dict) -> list[str]:
     if not path.is_file():
         return [f"{path} is missing."]
     text = path.read_text(encoding="utf-8")
+    if review_type(state) == "spec":
+        return spec_prompt_problems(path, normalize(text), state["spec"])
     problems = []
     if normalize(simplification_block()) not in normalize(text):
         problems.append(
@@ -430,6 +469,36 @@ def prompt_problems(review: Path, state: dict) -> list[str]:
                 "or as a prefix of at least 7 characters."
             )
     return problems
+
+
+def spec_prompt_problems(path: Path, text: str, spec: str) -> list[str]:
+    """The spec prompt check: each section the guide says to include
+    verbatim, and the spec's full path. text is normalized."""
+    problems = [
+        f"{path} doesn't contain the {section.split('.', 1)[0]} section word "
+        "for word."
+        for section in spec_sections()
+        if normalize(section) not in text
+    ]
+    if not names_path(text, normalize(spec)):
+        problems.append(f"{path} doesn't give the spec's full path, `{spec}`.")
+    return problems
+
+
+def spec_sections() -> list[str]:
+    """The sections the spec reviewer-prompt guide says to include
+    verbatim, one per blank-line-separated block."""
+    guide = read_template("spec/reviewer-prompt-guide")
+    text = guide.split(SECTIONS_START, 1)[1].split(SECTIONS_END, 1)[0]
+    return [block.strip() for block in text.split("\n\n") if block.strip()]
+
+
+def names_path(text: str, path: str) -> bool:
+    """Whether text holds path whole: with no character that could continue
+    a path right before or after it, though a full stop may end a sentence
+    after it."""
+    whole = rf"(?<![\w./~-]){re.escape(path)}(?![\w/~-]|\.[\w/~-])"
+    return re.search(whole, text) is not None
 
 
 def simplification_block() -> str:
