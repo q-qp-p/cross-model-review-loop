@@ -517,6 +517,58 @@ def test_a_code_review_gets_0_3_0s_messenger(repo):
     assert result.stdout == released.rstrip("\n") + "\n"
 
 
+@pytest.mark.parametrize("detached", [False, True], ids=["branch", "detached"])
+def test_spec_guides_name_the_spec_and_the_codes_branch(repo, detached):
+    if detached:
+        repo.git("checkout", "-q", "--detach")
+    spec = place_spec(repo, "outside").resolve()
+    review = prepare_spec(repo, spec)
+    guide, handoff = (
+        repo.xreview("prompt", review.name, "--template", f"spec/{name}")
+        for name in ("reviewer-prompt-guide", "claude-handoff-guide")
+    )
+    assert guide.returncode == handoff.returncode == 0, guide.stderr
+    on = (
+        f"at detached HEAD `{repo.head[:7]}`"
+        if detached
+        else "on branch `main`"
+    )
+    assert f"The spec under review is `{spec}`; give that full path" in (
+        guide.stdout
+    )
+    assert f"builds on is this repository, {on}.\n" in guide.stdout
+    assert f"critique of the spec `{spec}`. That session" in handoff.stdout
+    assert f"the spec at `{spec}`, and the existing code" in handoff.stdout
+    assert "{" not in guide.stdout + handoff.stdout
+
+
+def test_shared_texts_say_spec_in_a_spec_review(repo):
+    review = prepare_spec(repo, place_spec(repo, "untracked"))
+    state = json.loads((review / "state.json").read_text())
+
+    def filled(name: str) -> str:
+        return cli.normalize(cli.fill(cli.read_template(name), state))
+
+    assert "in a cross-model spec review." in filled("runner/session-b-header")
+    assert "review the spec against them." in filled(
+        "runner/repo-instructions"
+    )
+    decision = filled("runner/new-decision")
+    assert "the part of the spec and the existing code it affects" in decision
+    assert "give facts about the spec, the code and the situation" in decision
+    result = repo.xreview(
+        "prompt", review.name, "--template", "shared/messenger"
+    )
+    assert "which it needs to revise the spec." in result.stdout
+    assert (
+        "**While any xreview command runs,** don't edit tracked files or the "
+        "spec, or commit. The review covers the spec and the code as they "
+        "were when it started, and a change ends it. The spec is revised "
+        "after the Decided Plan, with `/xreview:spec-revise <name>`.\n"
+    ) in result.stdout
+    assert "usually takes 20 to 30 minutes to its first stop" in result.stdout
+
+
 def test_every_template_a_skill_names_exists():
     names = set()
     for skill in (ROOT / "skills").glob("*/SKILL.md"):

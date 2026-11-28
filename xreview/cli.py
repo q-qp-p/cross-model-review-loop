@@ -41,9 +41,22 @@ WORDS = {
         ),
         "first_stop": "20 to 30 minutes",
     },
+    "spec": {
+        "type": "spec",
+        "affected": "the part of the spec and the existing code",
+        "facts_about": "the spec, the code",
+        "after_review": "revise the spec",
+        "while_running": (
+            "don't edit tracked files or the spec, or commit. The review "
+            "covers the spec and the code as they were when it started, and a "
+            "change ends it. The spec is revised after the Decided Plan, with "
+            "`/xreview:spec-revise <name>`."
+        ),
+        "first_stop": "20 to 30 minutes",
+    },
 }
 # Every placeholder a template can hold that only a review can fill.
-PLACEHOLDERS = {"base", "head", *WORDS["code"]}
+PLACEHOLDERS = {"base", "head", "spec", "branch", *WORDS["code"]}
 
 
 class CheckFailed(Exception):
@@ -97,6 +110,14 @@ def fill(text: str, state: dict) -> str:
     found = dict(WORDS[kind])
     if kind == "code":
         found.update(base=state["base"], head=state["reviewed_head"])
+    else:
+        on = state["branch"]
+        found["spec"] = state["spec"]
+        found["branch"] = (
+            f"on branch `{on}`"
+            if on
+            else f"at detached HEAD `{state['reviewed_head'][:7]}`"
+        )
     for key, value in found.items():
         text = text.replace("{" + key + "}", value)
     return text
