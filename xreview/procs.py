@@ -1,9 +1,10 @@
-"""Running a reviewer process, and recognizing it again later.
+"""Running reviewer processes, and recognizing one again later.
 
 A reviewer runs in its own process group with its prompt on stdin, its
 output in its run folder, a progress line every so often, and a time
-limit. Its process ID and start time are recorded as it starts, so a later
-runner can tell whether that same process is still running.
+limit. Several can run at once, waited on in one loop. Each one's process
+ID and start time are recorded as it starts, so a later runner can tell
+whether that same process is still running.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import time
 from typing import Callable
 
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
-POLL_SECONDS = 0.2  # for our own child, which wait() checks cheaply
+POLL_SECONDS = 0.05  # for our own children, which poll() checks cheaply
 OTHER_POLL_SECONDS = 1.0  # for another runner's child, which needs ps
 
 
@@ -47,6 +48,143 @@ def stop(signum: int, frame) -> None:
     raise Stopped(signal.Signals(signum).name)
 
 
+class Call:
+    """A reviewer process started by Calls.start, and how it ended: its
+    exit code, or that it timed out or was killed by a stop signal."""
+
+    def __init__(
+        self,
+        proc: subprocess.Popen,
+        timeout: float,
+        progress_every: float,
+        progress: Callable[[float], None],
+    ):
+        self.proc = proc
+        self.timeout = timeout
+        self.progress_every = progress_every
+        self.progress = progress
+        self.began = self.reported = time.monotonic()
+        self.ended = False
+        self.code: int | None = None
+        self.timed_out = False
+        self.stopped: str | None = None  # the stop signal's name
+
+    @property
+    def pid(self) -> int:
+        return self.proc.pid
+
+
+class Calls:
+    """Reviewer processes started together and waited on in one loop.
+
+    The loop runs on the main thread, the only one Python lets set signal
+    handlers. While entered, a stop signal (SIGTERM, SIGHUP, SIGINT) is
+    noted and acted on at the loop's next poll: every process group still
+    running is killed, then Stopped is raised. So a stop never lands
+    halfway through starting a process or through on_exit."""
+
+    def __init__(self) -> None:
+        self.calls: list[Call] = []
+        self.signal: str | None = None
+
+    def __enter__(self) -> Calls:
+        self.previous = {sig: signal.getsignal(sig) for sig in STOP_SIGNALS}
+        for sig in STOP_SIGNALS:
+            signal.signal(sig, self.caught)
+        return self
+
+    def caught(self, signum: int, frame) -> None:
+        self.signal = signal.Signals(signum).name
+
+    def __exit__(self, kind, exc, tb) -> None:
+        try:
+            if exc is not None:
+                self.kill()
+        finally:
+            for sig, handler in self.previous.items():
+                signal.signal(sig, handler)
+        if exc is None and self.signal:
+            # A stop after the loop's last poll: delivered again with the
+            # usual handler, as if it came after the calls.
+            signal.raise_signal(signal.Signals[self.signal])
+
+    def start(
+        self,
+        argv: list[str],
+        prompt: str,
+        cwd: Path,
+        run_dir: Path,
+        *,
+        timeout: float,
+        progress_every: float,
+        progress: Callable[[float], None],
+        env: dict[str, str] | None = None,
+        on_start: Callable[[int, str | None], None] | None = None,
+    ) -> Call:
+        """Start argv in its own process group and return its call.
+
+        The prompt is written to run_dir/prompt.md and fed to stdin from
+        there; stdout and stderr go to events.jsonl and stderr.txt.
+        on_start gets the process ID and start time as soon as the process
+        exists. timeout, progress_every and progress are this call's own.
+        """
+        (run_dir / "prompt.md").write_text(prompt, encoding="utf-8")
+        with (
+            (run_dir / "prompt.md").open("rb") as stdin,
+            (run_dir / "events.jsonl").open("wb") as out,
+            (run_dir / "stderr.txt").open("wb") as err,
+        ):
+            proc = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                env=env,
+                stdin=stdin,
+                stdout=out,
+                stderr=err,
+                start_new_session=True,
+            )
+        call = Call(proc, timeout, progress_every, progress)
+        self.calls.append(call)
+        if on_start:
+            on_start(proc.pid, identity(proc.pid))
+        return call
+
+    def wait(self, on_exit: Callable[[Call], None] | None = None) -> None:
+        """Wait until every call has ended. on_exit gets each call as it
+        ends, while the others run on. A call past its own time limit has
+        its group killed and ends as timed out."""
+        while True:
+            if self.signal:
+                raise Stopped(self.signal)
+            running = [call for call in self.calls if not call.ended]
+            if not running:
+                return
+            now = time.monotonic()
+            for call in running:
+                code = call.proc.poll()
+                if code is None and now - call.began >= call.timeout:
+                    kill_group(call.pid)
+                    code = call.proc.wait()
+                    call.timed_out = True
+                if code is not None:
+                    call.ended, call.code = True, code
+                    if on_exit:
+                        on_exit(call)
+                elif now - call.reported >= call.progress_every:
+                    call.reported = now
+                    call.progress(now - call.began)
+            time.sleep(POLL_SECONDS)
+
+    def kill(self) -> None:
+        """Kill every call that hasn't ended, with its group, and mark it
+        stopped."""
+        for call in self.calls:
+            if not call.ended:
+                kill_group(call.pid)
+                call.proc.wait()
+                call.ended, call.stopped = True, self.signal or "error"
+
+
 def run(
     argv: list[str],
     prompt: str,
@@ -59,68 +197,26 @@ def run(
     env: dict[str, str] | None = None,
     on_start: Callable[[int, str | None], None] | None = None,
 ) -> int:
-    """Run argv and return its exit code.
-
-    The prompt is written to run_dir/prompt.md and fed to stdin from there;
-    stdout and stderr go to events.jsonl and stderr.txt. on_start gets the
-    process ID and start time as soon as the process exists. On a timeout
-    or a stop signal (SIGTERM, SIGHUP, SIGINT), the whole process group is
+    """Run argv on its own and return its exit code, as Calls.start
+    describes. On a timeout or a stop signal, the whole process group is
     killed before TimedOut or Stopped is raised, so no reviewer keeps
-    running after the runner gives up on it.
-    """
-    (run_dir / "prompt.md").write_text(prompt, encoding="utf-8")
-    previous = {sig: signal.getsignal(sig) for sig in STOP_SIGNALS}
-    for sig in STOP_SIGNALS:
-        signal.signal(sig, stop)
-    try:
-        with (
-            (run_dir / "prompt.md").open("rb") as stdin,
-            (run_dir / "events.jsonl").open("wb") as out,
-            (run_dir / "stderr.txt").open("wb") as err,
-        ):
-            with subprocess.Popen(
-                argv,
-                cwd=cwd,
-                env=env,
-                stdin=stdin,
-                stdout=out,
-                stderr=err,
-                start_new_session=True,
-            ) as proc:
-                try:
-                    if on_start:
-                        on_start(proc.pid, identity(proc.pid))
-                    return wait(proc, timeout, progress_every, progress)
-                except (TimedOut, Stopped):
-                    kill_group(proc.pid)
-                    proc.wait()
-                    raise
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
-
-
-def wait(
-    proc: subprocess.Popen,
-    timeout: float,
-    progress_every: float,
-    progress: Callable[[float], None],
-) -> int:
-    """Wait for proc to exit, calling progress every progress_every
-    seconds. Raises TimedOut once timeout seconds have passed."""
-    began = time.monotonic()
-    reported = began
-    while True:
-        try:
-            return proc.wait(timeout=POLL_SECONDS)
-        except subprocess.TimeoutExpired:
-            pass
-        now = time.monotonic()
-        if now - began >= timeout:
-            raise TimedOut()
-        if now - reported >= progress_every:
-            reported = now
-            progress(now - began)
+    running after the runner gives up on it."""
+    with Calls() as calls:
+        call = calls.start(
+            argv,
+            prompt,
+            cwd,
+            run_dir,
+            timeout=timeout,
+            progress_every=progress_every,
+            progress=progress,
+            env=env,
+            on_start=on_start,
+        )
+        calls.wait()
+    if call.timed_out:
+        raise TimedOut()
+    return call.code
 
 
 def wait_for_other(
