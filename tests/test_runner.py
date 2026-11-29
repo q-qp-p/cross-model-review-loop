@@ -2240,3 +2240,172 @@ def test_a_stop_while_waiting_for_earlier_reviewers_kills_both(
     assert review.step(CODEX)["status"] == review.step(OWN_STEP)["status"]
     assert review.step(CODEX)["status"] == "uncertain"
     assert stderr.count("while waiting for") == 2
+
+
+# --- a review an earlier version left mid-Step 3 -----------------------------
+
+OLD_SESSION = "44444444-4444-4444-8444-444444444444"
+
+
+def orphan(seconds: float) -> tuple[int, str]:
+    """A process that isn't this test's child, as a reviewer left by an
+    earlier runner isn't, so it's reaped when it exits."""
+    from xreview import procs
+
+    launcher = (
+        "import subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, '-c', "
+        f"'import time; time.sleep({seconds})'], start_new_session=True, "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        "print(p.pid)"
+    )
+    import sys
+
+    out = subprocess.run(
+        [sys.executable, "-c", launcher], capture_output=True, text=True
+    )
+    pid = int(out.stdout)
+    return pid, procs.identity(pid)
+
+
+def as_earlier_version(review) -> dict:
+    """The review's run state as 0.4.0 left it once Codex's Step 2 review
+    was done: no own review."""
+    cases = json.dumps({"own-review": "startup_fail"})
+    assert review.run(FAKE_CLAUDE_CASES=cases).returncode == 3
+    st = review.run_state()
+    own = st["steps"].pop("run:own-review")
+    shutil.rmtree(review.path / own["run"])
+    text = re.sub(
+        rf"## {OWN} \(FAILED\)\n.*?\n---\n\n",
+        "",
+        review.transcript(),
+        flags=re.S,
+    )
+    (review.path / "transcript.md").write_text(text)
+    st.update(claude_session=None, claude_started=False)
+    review.claude_log.unlink()  # the failed own review isn't 0.4.0's
+    return st
+
+
+def old_first_turn(review, st: dict, status: str, **fields) -> dict:
+    run = review.path / "runs" / "03-claude-rebuttal"
+    run.mkdir()
+    st["steps"]["run:rebuttal"] = {
+        "key": "run:rebuttal",
+        "status": status,
+        "run": "runs/03-claude-rebuttal",
+        "began": time.time(),
+        "pid": None,
+        "started": None,
+        "provider": "claude",
+        "label": "Step 3 — Claude rebuttal",
+        "out": "messages/03-rebuttal.md",
+        "heading": None,
+        "session": OLD_SESSION,
+        "first": True,
+        **fields,
+    }
+    st["claude_session"] = OLD_SESSION
+    (review.path / "run-state.json").write_text(json.dumps(st))
+    return st["steps"]["run:rebuttal"]
+
+
+@pytest.mark.parametrize("left", ["running", "finished", "uncertain"])
+def test_an_unfinished_first_turn_from_an_earlier_version_is_set_aside(
+    review, left, process_gone
+):
+    st = as_earlier_version(review)
+    reviews = len(codex_reviews(review))
+    fields = {}
+    if left == "running":
+        fields["pid"], fields["started"] = orphan(3)
+    rec = old_first_turn(
+        review,
+        st,
+        "uncertain" if left == "uncertain" else "launched",
+        **fields,
+    )
+    if left == "finished":
+        events = [
+            {"type": "system", "subtype": "init", "session_id": OLD_SESSION},
+            {
+                "type": "assistant",
+                "message": {"content": [{"type": "text", "text": "OLD"}]},
+            },
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "result": "OLD-ANSWER",
+                "session_id": OLD_SESSION,
+            },
+        ]
+        (review.path / rec["run"] / "events.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in events)
+        )
+    result = review.run()
+    assert result.returncode == 0, result.stderr
+    if left == "running":
+        assert (
+            "Claude is still working on Step 3 — Claude rebuttal from an "
+            "earlier run; waiting for it to finish." in result.stderr
+        )
+        assert process_gone(fields["pid"], wait=1)
+    text = review.transcript()
+    assert (
+        "## Step 3 — Claude rebuttal — set aside\n_" in text
+        and "Claude's first turn started on an earlier version of xreview and "
+        "hadn't finished, so it was set aside unused. Claude starts again in "
+        "a new session, with its own review first."
+        in text
+    )
+    assert "OLD-ANSWER" not in text
+    (own,) = own_calls(review)
+    assert own["new"] and own["session"] != OLD_SESSION
+    assert own["prompt"] == first_turn(review)
+    rebuttal = claude_call(review, "claude-rebuttal")
+    assert rebuttal["session"] == own["session"] and not rebuttal["new"]
+    state = json.loads((review.path / "state.json").read_text())
+    step3 = cli.fill(cli.read_template("code/step3-claude-rebuttal"), state)
+    assert rebuttal["prompt"] == step3.rstrip("\n") + "\n\nFAKE-CODEX-REVIEW\n"
+    assert (
+        review.path / "messages/03-rebuttal.md"
+    ).read_text() == "FAKE-REBUTTAL"
+    assert len(codex_reviews(review)) == reviews
+    assert review.run_state()["set_aside"][0]["session"] == OLD_SESSION
+
+
+def test_a_finished_rebuttal_from_an_earlier_version_goes_on_to_step_4(review):
+    st = as_earlier_version(review)
+    old_first_turn(review, st, "done", ended=time.time())
+    (review.path / "messages/03-rebuttal.md").write_text("OLD-REBUTTAL")
+    st["claude_started"] = True
+    (review.path / "run-state.json").write_text(json.dumps(st))
+    result = review.run()
+    assert result.returncode == 0, result.stderr
+    assert own_calls(review) == []
+    state = json.loads((review.path / "state.json").read_text())
+    response = review.calls("codex")[-1]
+    assert response["stdin"] == cli.compose(
+        ["code/step4-reviewer-response"], state, "OLD-REBUTTAL"
+    )
+    plan = claude_call(review, "claude-plan")
+    assert plan["session"] == OLD_SESSION and not plan["new"]
+    assert "set aside" not in review.transcript()
+
+
+def test_with_only_codexs_review_done_the_own_review_runs_alone(review):
+    st = as_earlier_version(review)
+    (review.path / "run-state.json").write_text(json.dumps(st))
+    reviews = len(codex_reviews(review))
+    result = review.run()
+    assert result.returncode == 0, result.stderr
+    assert len(codex_reviews(review)) == reviews
+    (own,) = own_calls(review)
+    assert own["new"] and own["prompt"] == first_turn(review)
+    assert review.headings()[-4:-1] == [
+        OWN,
+        "Step 3 — Claude rebuttal — sent to Codex",
+        "Step 4 — Codex response",
+    ]

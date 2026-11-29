@@ -41,6 +41,12 @@ KEPT = {
     "Claude's own review.",
 }
 REBUTTAL = "Step 3 — Claude rebuttal"
+SET_ASIDE_HEADING = "Step 3 — Claude rebuttal — set aside"
+SET_ASIDE = (
+    "Claude's first turn started on an earlier version of xreview and hadn't "
+    "finished, so it was set aside unused. Claude starts again in a new "
+    "session, with its own review first."
+)
 REBUTTAL_SENT = "Step 3 — Claude rebuttal — sent to Codex"
 CODEX_RESPONSE = "Step 4 — Codex response"
 PLAN = "Step 5 — Claude final plan"
@@ -886,6 +892,7 @@ class Runner:
             if problems:
                 raise cli.CheckFailed("\n".join(problems))
         self.setup_check()
+        self.set_aside_old_first_turn()
         feedback = self.first_reviews()
         rebuttal = self.claude_step(
             "run:rebuttal",
@@ -945,6 +952,11 @@ class Runner:
         one is uncertain without --retry-uncertain, whatever has no answer
         is sent, with one tree check before. Returns Codex's review once
         both are accepted."""
+        rebuttal = self.st["steps"].get("run:rebuttal")
+        if rebuttal and rebuttal["status"] == DONE:
+            # An earlier version's Step 3 was Session B's first turn.
+            review = self.st["steps"][CODEX_KEY]
+            return self.path(review["out"]).read_text(encoding="utf-8")
         settled, failed = {}, {}
         for key, settle in (
             (CODEX_KEY, self.codex_settle),
@@ -1005,6 +1017,24 @@ class Runner:
         return self.path(self.st["steps"][CODEX_KEY]["out"]).read_text(
             encoding="utf-8"
         )
+
+    def set_aside_old_first_turn(self) -> None:
+        """Set aside an earlier version's unfinished first Session B turn,
+        which it sent as Step 3: its reviewer is waited for if still
+        running, its answer is never used, and Session B starts again in a
+        new session, with its own review first."""
+        rec = self.st["steps"].get("run:rebuttal")
+        if not rec or not rec.get("first") or rec["status"] == DONE:
+            return
+        if rec["status"] in (LAUNCHED, UNCERTAIN):
+            self.settle(rec, lambda run_dir: None, claude.DISPLAY_NAME)
+        transcript.append_once(
+            self.review, SET_ASIDE_HEADING, SET_ASIDE, transcript.now()
+        )
+        del self.st["steps"]["run:rebuttal"]
+        self.st.setdefault("set_aside", []).append(rec)
+        self.st["claude_started"] = False
+        self.save()
 
     def first_failure(self, failed: dict[str, Exception]) -> Exception:
         """One error for the first reviews that ended badly, Codex's first:
