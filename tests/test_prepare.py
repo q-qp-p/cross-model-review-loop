@@ -20,7 +20,7 @@ import pytest
 from xreview import cli
 
 ROOT = Path(__file__).resolve().parents[1]
-RELEASED = ROOT / "tests" / "fixtures" / "0.3.0"
+RELEASED = ROOT / "tests" / "fixtures" / "code-review"
 BLOCK = cli.simplification_block()
 
 

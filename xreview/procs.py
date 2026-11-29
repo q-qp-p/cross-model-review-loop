@@ -167,6 +167,9 @@ class Calls:
                     code = call.proc.wait()
                     call.timed_out = True
                 if code is not None:
+                    if self.signal:
+                        # Ends as stopped, with the rest.
+                        raise Stopped(self.signal)
                     call.ended, call.code = True, code
                     if on_exit:
                         on_exit(call)

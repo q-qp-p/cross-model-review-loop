@@ -6,7 +6,8 @@ error_after_work (fails after a tool call) | no_result | wrong_session |
 empty | timeout (sleeps) | mode_default (Auto switches off after startup,
 as when it isn't available) | sandbox_broken (the shell command fails to
 start its sandbox) | edit_tracked (edits a.txt) | edit_spec (appends to
-the file FAKE_SPEC names) | slow (a tool call, then a second's wait) |
+the file FAKE_SPEC names) | edit_tracked_late (edits a.txt after its
+FAKE_CLAUDE_SLEEPS wait) | slow (a tool call, then a second's wait) |
 refused_tools (two refused tool calls and a failed one).
 
 The answer is FAKE_CLAUDE_TEXT if set, else "FAKE-CLAUDE-ANSWER". A
@@ -215,6 +216,8 @@ if case == "edit_spec":
         f.write("Changed by Claude.\n")
 
 time.sleep(float(for_step("FAKE_CLAUDE_SLEEPS", 0)))
+if case == "edit_tracked_late":
+    Path("a.txt").write_text("changed by Claude\n")
 answer = for_step(
     "FAKE_CLAUDE_ANSWERS",
     os.environ.get("FAKE_CLAUDE_TEXT", "FAKE-CLAUDE-ANSWER"),

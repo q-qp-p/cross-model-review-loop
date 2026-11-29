@@ -54,7 +54,7 @@ def test_at_a_stop_it_shows_decisions_refusals_and_how_to_open_each(repo):
     assert (
         lines[0] == f"Review {review.name}: at a stop, with 2 open decisions."
     )
-    assert lines[1] == "Finished (latest 5 of 9):"
+    assert lines[1] == "Finished (latest 5 of 10):"
     assert lines[2].startswith("  Step 5 — Claude final plan, ")
     assert lines[6].startswith("  Decision round 1 — Claude merged options, ")
     assert (

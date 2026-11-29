@@ -30,6 +30,9 @@ LOCK = "run.lock"
 DONE, LAUNCHED, FAILED, UNCERTAIN = "done", "launched", "failed", "uncertain"
 REVIEWER_PROMPT_SENT = "Reviewer prompt — sent to Codex"
 CODEX_REVIEW = "Step 2 — Codex review"
+OWN_REVIEW = "Step 2 — Claude's own review"
+# The two first reviews, which run side by side.
+CODEX_KEY, OWN_KEY = "run:codex-review", "run:own-review"
 REBUTTAL = "Step 3 — Claude rebuttal"
 REBUTTAL_SENT = "Step 3 — Claude rebuttal — sent to Codex"
 CODEX_RESPONSE = "Step 4 — Codex response"
@@ -465,20 +468,32 @@ class Runner:
     ) -> str | Ready:
         """Codex's reply if the step has one, from this run or an earlier
         one; otherwise the step, saved as launched and ready to send."""
+        found, resend = self.codex_settle(key)
+        if found is not None:
+            return found
+        if self.offline:
+            raise NeedsCall(received)
+        self.tree_check()
+        return self.codex_ready(key, message, sent, received, resend)
+
+    def codex_settle(self, key: str) -> tuple[str | None, bool]:
+        """(Codex's reply, False) if the step has one, from this run or an
+        earlier one; otherwise (None, whether the next send is a resend)."""
         rec = self.st["steps"].get(key)
         if rec and rec["status"] == DONE:
-            return self.path(rec["out"]).read_text(encoding="utf-8")
-        expected = self.state["reviewer_session_id"]
+            return self.path(rec["out"]).read_text(encoding="utf-8"), False
         found, resend = self.pending(
             key, self.codex_finished, codex.DISPLAY_NAME
         )
         if found:
-            return self.codex_accept(self.st["steps"][key], *found)
-        if self.offline:
-            raise NeedsCall(received)
-        problems = cli.tree_problems(self.review, self.state)
-        if problems:
-            raise cli.CheckFailed("\n".join(problems))
+            return self.codex_accept(self.st["steps"][key], *found), False
+        return None, resend
+
+    def codex_ready(
+        self, key: str, message: str, sent: str, received: str, resend: bool
+    ) -> Ready:
+        """The step, saved as launched and ready to send."""
+        expected = self.state["reviewer_session_id"]
         if resend:
             message = self.resent(message)
         number = transcript.attempt(self.review, sent)
@@ -540,6 +555,7 @@ class Runner:
         )
         self.finish(rec)
         self.done(rec["label"], took, run_dir)
+        self.release()
         return reply
 
     # --- Claude steps --------------------------------------------------------
@@ -575,9 +591,26 @@ class Runner:
         """Session B's answer if the step has one, from this run or an
         earlier one; otherwise the step, saved as launched and ready to
         send."""
+        found, resend = self.claude_settle(key)
+        if found is not None:
+            return found
+        if self.offline:
+            raise NeedsCall(label)
+        self.tree_check()
+        return self.claude_ready(
+            key, tag, label, prompt, out, heading, blocked, resend
+        )
+
+    def claude_settle(self, key: str) -> tuple[str | None, bool]:
+        """(Session B's answer, False) if the step has one, from this run
+        or an earlier one; otherwise (None, whether the next send is a
+        resend). A held answer is still in its run folder."""
         rec = self.st["steps"].get(key)
         if rec and rec["status"] == DONE:
-            return self.path(rec["out"]).read_text(encoding="utf-8")
+            out = self.path(rec["out"])
+            if rec.get("held"):
+                out = self.path(rec["run"]) / "response.md"
+            return out.read_text(encoding="utf-8"), False
         session_of = rec["session"] if rec else None
         found, resend = self.pending(
             key,
@@ -585,12 +618,22 @@ class Runner:
             claude.DISPLAY_NAME,
         )
         if found is not None:
-            return self.claude_accept(self.st["steps"][key], found)
-        if self.offline:
-            raise NeedsCall(label)
-        problems = cli.tree_problems(self.review, self.state)
-        if problems:
-            raise cli.CheckFailed("\n".join(problems))
+            return self.claude_accept(self.st["steps"][key], found), False
+        return None, resend
+
+    def claude_ready(
+        self,
+        key: str,
+        tag: str,
+        label: str,
+        prompt: str,
+        out: str,
+        heading: str | None,
+        blocked: list[Path] | None,
+        resend: bool,
+    ) -> Ready:
+        """The step, saved as launched and ready to send. A first turn
+        starts a new session."""
         first = not self.st["claude_started"]
         if first:
             # A first turn that may have started its session can't reuse
@@ -649,6 +692,8 @@ class Runner:
         self.check_tree(rec, run_dir, claude.DISPLAY_NAME)
         if rec["first"]:
             self.st["claude_started"] = True
+        if rec["key"] == OWN_KEY:
+            return self.hold_own_review(rec, text)
         write_atomic(self.path(rec["out"]), text)
         crash(f"{rec['key']}:saved")
         took = cli.duration(time.time() - rec["began"])
@@ -663,11 +708,86 @@ class Runner:
         self.done(rec["label"], took, run_dir)
         return text
 
+    def hold_own_review(self, rec: dict, text: str) -> str:
+        """Accept Session B's own review, but leave it in its run folder
+        until release() records it."""
+        run_dir = self.path(rec["run"])
+        write_atomic(run_dir / "response.md", text)
+        rec["held"] = True
+        self.finish(rec)
+        crash(f"{rec['key']}:saved")
+        self.done(
+            rec["label"], cli.duration(rec["ended"] - rec["began"]), run_dir
+        )
+        self.release()
+        return text
+
+    def release(self) -> None:
+        """Record Session B's held own review, in messages/ and the
+        transcript, once Codex's Step 2 review is accepted, so the
+        transcript keeps Codex's review first."""
+        rec = self.st["steps"].get(OWN_KEY)
+        review = self.st["steps"].get(CODEX_KEY)
+        if not (rec and rec.get("held") and review):
+            return
+        if review["status"] != DONE:
+            return
+        run_dir = self.path(rec["run"])
+        text = (run_dir / "response.md").read_text(encoding="utf-8")
+        write_atomic(self.path(rec["out"]), text)
+        took = cli.duration(rec["ended"] - rec["began"])
+        transcript.append_once(
+            self.review,
+            rec["heading"],
+            text,
+            f"{transcript.now()} · run {run_dir.name[:2]} · {took}",
+        )
+        rec["held"] = False
+        self.save()
+
     # --- shared by both ------------------------------------------------------
 
     def send(self, ready: Ready) -> str:
         """Send a step by itself and return its answer."""
         return ready.finish(procs.alone(ready.launch))
+
+    def side_by_side(self, ready: list[Ready]) -> None:
+        """Send the steps together, each finished as its call ends. One
+        that ends badly leaves the others to finish; then its error is
+        raised, the first step's before the second's."""
+        failed: dict[str, Exception] = {}
+        launched: dict[procs.Call, Ready] = {}
+
+        def finish(call: procs.Call) -> None:
+            step = launched[call]
+            try:
+                step.finish(call)
+            except (procs.CallFailed, procs.CallUncertain) as exc:
+                failed[step.rec["key"]] = exc
+
+        calls = procs.Calls()
+        try:
+            with calls:
+                for step in ready:
+                    try:
+                        launched[step.launch(calls)] = step
+                    except (procs.CallFailed, procs.CallUncertain) as exc:
+                        failed[step.rec["key"]] = exc
+                calls.wait(finish)
+        except procs.Stopped:
+            for call in calls.calls:
+                if call.stopped:
+                    finish(call)
+        for step in ready:
+            if step.rec["key"] in failed:
+                raise failed[step.rec["key"]]
+
+    def tree_check(self) -> None:
+        """The tree check before a send: a problem stops the run before
+        anything is sent or saved."""
+        problems = cli.tree_problems(self.review, self.state)
+        if problems:
+            raise cli.CheckFailed("\n".join(problems))
 
     def check_tree(self, rec: dict, run_dir: Path, who: str) -> None:
         """The tree check after a call: an answer given while HEAD moved or
@@ -755,23 +875,12 @@ class Runner:
             if problems:
                 raise cli.CheckFailed("\n".join(problems))
         self.setup_check()
-        prompt = (self.review / "reviewer-prompt.md").read_text(
-            encoding="utf-8"
-        )
-        feedback = self.codex_step(
-            "run:codex-review", prompt, REVIEWER_PROMPT_SENT, CODEX_REVIEW
-        )
+        feedback = self.first_reviews()
         rebuttal = self.claude_step(
             "run:rebuttal",
             "rebuttal",
             REBUTTAL,
-            join(
-                self.template("runner/session-b-header"),
-                self.template("runner/first-turn"),
-                *self.repo_instructions(),
-                self.template(self.steps["rebuttal"]),
-                feedback,
-            ),
+            join(self.template(self.steps["rebuttal"]), feedback),
             "messages/03-rebuttal.md",
         )
         response = self.codex_step(
@@ -817,6 +926,60 @@ class Runner:
             if self.st["decisions"]:
                 self.ranking_round(1, sorted(self.numbers()))
         self.stop()
+
+    def first_reviews(self) -> str:
+        """Codex's Step 2 review and Session B's own review, sent side by
+        side, with one tree check before. Returns Codex's review once both
+        are accepted."""
+        review, review_resend = self.codex_settle(CODEX_KEY)
+        own, own_resend = self.claude_settle(OWN_KEY)
+        ready = []
+        if review is None or own is None:
+            self.tree_check()
+        if review is None:
+            prompt = (self.review / "reviewer-prompt.md").read_text(
+                encoding="utf-8"
+            )
+            ready.append(
+                self.codex_ready(
+                    CODEX_KEY,
+                    prompt,
+                    REVIEWER_PROMPT_SENT,
+                    CODEX_REVIEW,
+                    review_resend,
+                )
+            )
+        if own is None:
+            ready.append(
+                self.claude_ready(
+                    OWN_KEY,
+                    "own review",
+                    OWN_REVIEW,
+                    join(
+                        self.template("runner/session-b-header"),
+                        self.template("runner/first-turn"),
+                        *self.repo_instructions(),
+                        self.template("runner/own-review"),
+                    ),
+                    "messages/02-own-review.md",
+                    OWN_REVIEW,
+                    self.first_blocked(),
+                    own_resend,
+                )
+            )
+        self.side_by_side(ready)
+        self.release()
+        return self.path(self.st["steps"][CODEX_KEY]["out"]).read_text(
+            encoding="utf-8"
+        )
+
+    def first_blocked(self) -> list[Path]:
+        """What Session B's own review can't read, on every send: every
+        copy of Codex's review, and Session A's prompt to Codex."""
+        return [
+            *self.codex_copies(),
+            (self.review / "reviewer-prompt.md").resolve(),
+        ]
 
     # --- the open decisions --------------------------------------------------
 
@@ -983,7 +1146,7 @@ class Runner:
         self.save()
 
     def codex_copies(self) -> list[Path]:
-        """Everywhere a copy of Codex's ranking is kept: the review's run
+        """Everywhere a copy of Codex's answers is kept: the review's run
         folders, its transcript, and Codex's own home folder."""
         home = os.environ.get("CODEX_HOME") or Path.home() / ".codex"
         return [
