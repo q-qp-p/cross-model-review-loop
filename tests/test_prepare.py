@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import textwrap
 
@@ -19,6 +20,7 @@ import pytest
 from xreview import cli
 
 ROOT = Path(__file__).resolve().parents[1]
+RELEASED = ROOT / "tests" / "fixtures" / "0.3.0"
 BLOCK = cli.simplification_block()
 
 
@@ -31,6 +33,7 @@ def test_creates_state_header_and_summary(repo):
     review = repo.path / ".reviews" / "main"
     state = json.loads((review / "state.json").read_text())
     assert state == {
+        "type": "code",
         "base": repo.base,
         "reviewed_head": repo.head,
         "reviewer_session_id": None,
@@ -196,6 +199,186 @@ def test_a_branch_name_outside_the_pattern_needs_a_name(repo):
     assert repo.prepare("--name", "fix-ab").name == "fix-ab"
 
 
+# --- prepare --spec ---------------------------------------------------------
+
+SPEC_TEXT = "# Retry plan\n\nRetry twice, then stop.\n"
+
+
+def run_git(folder: Path, env: dict, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args],
+        cwd=folder,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
+def place_spec(repo, setup: str) -> Path:
+    """Write a spec in one of the setups spec review must work in."""
+    folder = {
+        "outside": repo.tmp / "specs",
+        "other repo": repo.tmp / "specs-repo",
+        "tracked, spaces": repo.path / "my notes",
+    }.get(setup, repo.path / "docs")
+    folder.mkdir(parents=True, exist_ok=True)
+    name = "retry [draft].md" if setup == "tracked, spaces" else "retry.md"
+    spec = folder / name
+    spec.write_text(SPEC_TEXT)
+    if setup == "other repo":
+        run_git(folder, repo.env, "init", "-q", "-b", "main")
+        run_git(folder, repo.env, "add", name)
+        run_git(folder, repo.env, "commit", "-q", "-m", "Add spec")
+    elif setup == "staged":
+        repo.git("add", str(spec))
+    elif setup.startswith("tracked"):
+        repo.commit(str(spec.relative_to(repo.path)), SPEC_TEXT, "Add spec")
+        if setup != "tracked, clean":
+            spec.write_text(SPEC_TEXT + "\nEdited, not committed.\n")
+    return spec
+
+
+def prepare_spec(repo, spec, *args: str, **kwargs) -> Path:
+    result = repo.xreview("prepare", "--spec", str(spec), *args, **kwargs)
+    assert result.returncode == 0, result.stderr
+    (review,) = (repo.path / ".reviews").glob("*")
+    return review
+
+
+@pytest.mark.parametrize(
+    "setup, where",
+    [
+        ("untracked", "untracked in this repo"),
+        ("tracked, clean", "tracked in this repo"),
+        ("tracked, edited", "tracked in this repo"),
+        ("staged", "tracked in this repo"),
+        ("tracked, spaces", "tracked in this repo"),
+        ("outside", "outside this repo"),
+        ("other repo", "outside this repo"),
+    ],
+)
+def test_prepare_spec_works_wherever_the_spec_is(repo, setup, where):
+    spec = place_spec(repo, setup).resolve()
+    result = repo.xreview("prepare", "--spec", str(spec))
+    assert result.returncode == 0, result.stderr
+    name = "spec-retry--draft-" if setup == "tracked, spaces" else "spec-retry"
+    review = repo.path / ".reviews" / name
+    assert (review / "spec-reviewed.md").read_bytes() == spec.read_bytes()
+    head = repo.git("rev-parse", "HEAD").strip()
+    subject = repo.git("log", "-1", "--format=%s").strip()
+    state = json.loads((review / "state.json").read_text())
+    assert state == {
+        "type": "spec",
+        "spec": str(spec),
+        "branch": "main",
+        "reviewed_head": head,
+        "reviewer_session_id": None,
+    }
+    header = (review / "transcript.md").read_text()
+    assert header.startswith(
+        f"# Review transcript — {name}\n\n"
+        "- Review type: spec\n"
+        "- Reviewer: Codex (codex-cli 0.0.0-fake)\n"
+        f"- Spec: {spec} — {where}\n"
+        "- Branch: main\n"
+        f"- Reviewed head: {head} — {subject}\n"
+        "- Started: "
+    ), header
+    assert result.stdout == (
+        f"## xreview spec review `{name}`\n\n"
+        f"- Folder: `.reviews/{name}/`\n"
+        f"- Spec: `{spec}`, {where}\n"
+        "- Branch: `main`\n"
+        f"- Reviewed head: `{head[:7]}` {subject}\n"
+    )
+
+
+def test_a_spec_review_on_a_detached_head_has_no_branch(repo):
+    repo.git("checkout", "-q", "--detach")
+    review = prepare_spec(repo, place_spec(repo, "untracked"))
+    assert json.loads((review / "state.json").read_text())["branch"] is None
+    header = (review / "transcript.md").read_text()
+    assert "\n- Branch: none, detached HEAD\n" in header
+
+
+@pytest.mark.parametrize("where", ["subfolder", "home"])
+def test_a_spec_path_is_resolved_from_where_the_command_ran(repo, where):
+    home = repo.tmp / "home"
+    folder = repo.path / "sub" if where == "subfolder" else home
+    folder.mkdir()
+    spec = folder / "plan.md"
+    spec.write_text(SPEC_TEXT)
+    given = "plan.md" if where == "subfolder" else "~/plan.md"
+    cwd = folder if where == "subfolder" else repo.path
+    review = prepare_spec(repo, given, cwd=cwd, HOME=str(home))
+    state = json.loads((review / "state.json").read_text())
+    assert state["spec"] == str(spec.resolve())
+
+
+@pytest.mark.parametrize("case", ["missing", "folder", "under .reviews"])
+def test_a_path_that_isnt_a_spec_to_review_is_refused(repo, case):
+    if case == "under .reviews":
+        review = prepare_spec(repo, place_spec(repo, "untracked"))
+        given = review / "spec-reviewed.md"
+    else:
+        given = repo.path / ("nope.md" if case == "missing" else "docs")
+        (repo.path / "docs").mkdir()
+    before = sorted((repo.path / ".reviews").glob("*"))
+    result = repo.xreview("prepare", "--spec", str(given))
+    assert result.returncode == 1
+    message = {
+        "missing": f"no spec at `{given.resolve()}`.",
+        "folder": f"{given.resolve()} is a folder; give the spec's file.",
+        "under .reviews": "is inside .reviews/, where xreview keeps its own",
+    }[case]
+    assert message in result.stderr
+    assert sorted((repo.path / ".reviews").glob("*")) == before
+
+
+def test_a_base_and_a_spec_together_are_a_usage_error(repo):
+    spec = place_spec(repo, "untracked")
+    for args in (("prepare",), ("prepare", repo.base, "--spec", str(spec))):
+        result = repo.xreview(*args)
+        assert result.returncode == 2
+        assert "give either a base commit or --spec <path>." in result.stderr
+
+
+def test_a_tracked_spec_doesnt_hide_other_uncommitted_files(repo):
+    spec = place_spec(repo, "tracked, spaces")
+    (repo.path / "a.txt").write_text("edited\n")
+    result = repo.xreview("prepare", "--spec", str(spec))
+    assert result.returncode == 1
+    assert "uncommitted changes to tracked files" in result.stderr
+    assert "a.txt" in result.stderr and "retry" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    "file, name",
+    [
+        ("notes/spec__spec_review.md", "spec__spec_review"),
+        ("docs/retry-plan.md", "spec-retry-plan"),
+        ("Spec-Draft.md", "Spec-Draft"),
+        ("plan (v2).md", "spec-plan--v2-"),
+    ],
+)
+def test_a_spec_review_is_named_after_its_spec(repo, file, name):
+    spec = repo.path / file
+    spec.parent.mkdir(exist_ok=True)
+    spec.write_text(SPEC_TEXT)
+    assert prepare_spec(repo, spec).name == name
+
+
+def test_a_spec_reviews_name_can_be_given_and_repeats_get_a_suffix(repo):
+    spec = place_spec(repo, "untracked")
+    names = []
+    for args in ((), (), ("--name", "mine")):
+        result = repo.xreview("prepare", "--spec", str(spec), *args)
+        assert result.returncode == 0, result.stderr
+        names.append(re.search(r"review `([^`]+)`", result.stdout).group(1))
+    assert names == ["spec-retry", "spec-retry-2", "mine"]
+
+
 # --- check ------------------------------------------------------------------
 
 
@@ -287,12 +470,146 @@ def test_missing_prompt_fails(repo, review):
     assert "reviewer-prompt.md is missing" in result.stderr
 
 
+# --- check, spec reviews ---------------------------------------------------
+
+
+@pytest.fixture
+def spec_review(repo) -> tuple[Path, Path]:
+    spec = place_spec(repo, "outside").resolve()
+    review = repo.prepare_spec(spec)
+    repo.write_spec_prompt(review, f"`{spec}`")
+    return review, spec
+
+
+def test_a_spec_review_with_a_valid_prompt_passes(repo, spec_review):
+    review, _ = spec_review
+    assert "branch `main`" not in (review / "reviewer-prompt.md").read_text()
+    result = check(repo, review)
+    assert (result.returncode, result.stdout) == (0, "ok\n"), result.stderr
+
+
+@pytest.mark.parametrize("missing", range(4))
+def test_each_missing_section_fails_and_is_named(repo, spec_review, missing):
+    review, spec = spec_review
+    sections = cli.spec_sections()
+    name = sections.pop(missing).split(".", 1)[0]
+    repo.write_spec_prompt(review, f"`{spec}`", sections)
+    result = check(repo, review)
+    assert result.returncode == 1
+    assert (
+        f"doesn't contain the {name} section word for word." in result.stderr
+    )
+    assert result.stderr.count("section word for word") == 1
+
+
+@pytest.mark.parametrize("quoted", [False, True], ids=["reflowed", "quoted"])
+def test_spec_prompt_check_accepts_reflowed_and_quoted_sections(
+    repo, spec_review, quoted
+):
+    review, spec = spec_review
+    sections = [
+        textwrap.fill(" ".join(s.split()), 60) for s in cli.spec_sections()
+    ]
+    if quoted:
+        sections = [
+            "\n".join("> " + line for line in s.splitlines()) for s in sections
+        ]
+    repo.write_spec_prompt(review, f"`{spec}`", sections)
+    result = check(repo, review)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "named, whole",
+    [
+        ("`{spec}`", True),
+        ("at {spec}.", True),
+        ("{spec}.bak", False),
+        ("{spec}-old", False),
+        ("/elsewhere{spec}", False),
+        ("retry.md", False),
+    ],
+)
+def test_spec_prompt_check_needs_the_specs_whole_path(
+    repo, spec_review, named, whole
+):
+    review, spec = spec_review
+    repo.write_spec_prompt(review, named.format(spec=spec))
+    result = check(repo, review)
+    assert (result.returncode == 0) == whole, result.stderr
+    if not whole:
+        assert f"doesn't give the spec's full path, `{spec}`." in result.stderr
+
+
+def test_spec_prompt_check_takes_a_path_with_spaces(repo):
+    spec = place_spec(repo, "tracked, spaces").resolve()
+    review = repo.prepare_spec(spec)
+    repo.write_spec_prompt(review, f"`{spec}`")
+    assert check(repo, review).returncode == 0
+
+
+@pytest.mark.parametrize("change", ["edited", "deleted"])
+def test_a_changed_or_deleted_spec_fails_until_its_copied_back(
+    repo, spec_review, change
+):
+    review, spec = spec_review
+    if change == "edited":
+        spec.write_text("Changed.\n")
+    else:
+        spec.unlink()
+    result = check(repo, review)
+    assert result.returncode == 1
+    copy = f".reviews/{review.name}/spec-reviewed.md"
+    assert (
+        f"The spec has changed since the review started: `{spec}`. This "
+        f"review covers the version in `{copy}`. To keep this review, copy "
+        f"that file back to `{spec}`. To review the new version instead, run "
+        "/xreview:spec-review again in the session that wrote the spec."
+    ) in result.stderr
+    shutil.copyfile(review / "spec-reviewed.md", spec)
+    assert check(repo, review).returncode == 0
+
+
+def test_a_tracked_specs_own_edits_pass_even_once_staged(repo):
+    spec = place_spec(repo, "tracked, spaces").resolve()
+    review = repo.prepare_spec(spec)
+    repo.write_spec_prompt(review, f"`{spec}`")
+    assert check(repo, review).returncode == 0
+    repo.git("add", str(spec))
+    result = check(repo, review)
+    assert result.returncode == 0, result.stderr
+
+
+def test_head_or_another_tracked_file_changing_fails_a_spec_review(
+    repo, spec_review
+):
+    review, _ = spec_review
+    (repo.path / "a.txt").write_text("edited\n")
+    result = check(repo, review)
+    assert result.returncode == 1
+    assert "a.txt" in result.stderr
+    assert "stash them to keep this review" in result.stderr
+    repo.git("checkout", "--", "a.txt")
+    later = repo.commit("c.txt", "new\n", "Later commit")
+    result = check(repo, review)
+    assert result.returncode == 1
+    assert (
+        f"HEAD has moved since prepare (reviewed {repo.head[:7]}, now "
+        f"{later[:7]}). This review reads the code at {repo.head[:7]} only. "
+        "To review the spec against the new commits, run /xreview:spec-review "
+        "again in the session that wrote the spec."
+    ) in result.stderr
+
+
 @pytest.mark.usefixtures("review")
 @pytest.mark.parametrize("name", ["nosuch", "../.."])
 def test_unknown_review_is_refused(repo, name):
     result = repo.xreview("check", name)
     assert result.returncode == 1
     assert "no review named" in result.stderr
+    assert (
+        "/xreview:code-review or /xreview:spec-review first" in result.stderr
+    )
 
 
 # --- prompt -----------------------------------------------------------------
@@ -315,9 +632,72 @@ def test_name_needed_only_for_placeholders(repo):
     assert result.returncode == 0, result.stderr
     protocol = ROOT / "templates/shared/protocol.md"
     assert result.stdout == protocol.read_text()
-    result = repo.xreview("prompt", "--template", "code/reviewer-prompt-guide")
-    assert result.returncode == 1
-    assert "needs a review name" in result.stderr
+    for template in ("code/reviewer-prompt-guide", "shared/messenger"):
+        result = repo.xreview("prompt", "--template", template)
+        assert result.returncode == 1
+        assert "needs a review name" in result.stderr
+
+
+def test_a_code_review_gets_0_3_0s_messenger(repo):
+    review = repo.prepare()
+    result = repo.xreview(
+        "prompt", review.name, "--template", "shared/messenger"
+    )
+    assert result.returncode == 0, result.stderr
+    released = (RELEASED / "shared/messenger.md").read_text()
+    assert result.stdout == released.rstrip("\n") + "\n"
+
+
+@pytest.mark.parametrize("detached", [False, True], ids=["branch", "detached"])
+def test_spec_guides_name_the_spec_and_the_codes_branch(repo, detached):
+    if detached:
+        repo.git("checkout", "-q", "--detach")
+    spec = place_spec(repo, "outside").resolve()
+    review = prepare_spec(repo, spec)
+    guide, handoff = (
+        repo.xreview("prompt", review.name, "--template", f"spec/{name}")
+        for name in ("reviewer-prompt-guide", "claude-handoff-guide")
+    )
+    assert guide.returncode == handoff.returncode == 0, guide.stderr
+    on = (
+        f"at detached HEAD `{repo.head[:7]}`"
+        if detached
+        else "on branch `main`"
+    )
+    assert f"The spec under review is `{spec}`; give that full path" in (
+        guide.stdout
+    )
+    assert f"builds on is this repository, {on}.\n" in guide.stdout
+    assert f"critique of the spec `{spec}`. That session" in handoff.stdout
+    assert f"the spec at `{spec}`, and the existing code" in handoff.stdout
+    assert "{" not in guide.stdout + handoff.stdout
+
+
+def test_shared_texts_say_spec_in_a_spec_review(repo):
+    review = prepare_spec(repo, place_spec(repo, "untracked"))
+    state = json.loads((review / "state.json").read_text())
+
+    def filled(name: str) -> str:
+        return cli.normalize(cli.fill(cli.read_template(name), state))
+
+    assert "in a cross-model spec review." in filled("runner/session-b-header")
+    assert "review the spec against them." in filled(
+        "runner/repo-instructions"
+    )
+    decision = filled("runner/new-decision")
+    assert "the part of the spec and the existing code it affects" in decision
+    assert "give facts about the spec, the code and the situation" in decision
+    result = repo.xreview(
+        "prompt", review.name, "--template", "shared/messenger"
+    )
+    assert "which it needs to revise the spec." in result.stdout
+    assert (
+        "**While any xreview command runs,** don't edit tracked files or the "
+        "spec, or commit. The review covers the spec and the code as they "
+        "were when it started, and a change ends it. The spec is revised "
+        "after the Decided Plan, with `/xreview:spec-revise <name>`.\n"
+    ) in result.stdout
+    assert "usually takes 20 to 30 minutes to its first stop" in result.stdout
 
 
 def test_every_template_a_skill_names_exists():
@@ -341,7 +721,7 @@ def test_every_template_the_runner_names_exists():
     for module in ("runner.py", "status.py"):
         text = (ROOT / "xreview" / module).read_text()
         names.update(
-            re.findall(r'"((?:code|shared|runner)/[a-z0-9-]+)"', text)
+            re.findall(r'"((?:code|spec|shared|runner)/[a-z0-9-]+)"', text)
         )
     assert len(names) >= 15, names
     for name in sorted(names):

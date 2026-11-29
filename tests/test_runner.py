@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import time
@@ -22,6 +23,8 @@ from xreview import cli
 
 ROOT = Path(__file__).resolve().parents[1]
 XREVIEW = ROOT / "bin" / "xreview"
+# Code review's texts as 0.3.0 sent them, which a code review still sends.
+RELEASED = ROOT / "tests" / "fixtures" / "0.3.0"
 SESSION = "01a11457-66e5-73e3-8c89-991f3b54c198"  # the fake codex's thread
 ANSWERS = {
     "claude": {
@@ -44,14 +47,18 @@ HEADINGS = [
 
 
 class Review:
-    """A prepared review with a valid prompt and handoff, and helpers to
-    run xreview on it against the fakes."""
+    """A prepared review, of the commits or of spec, with a valid prompt and
+    handoff, and helpers to run xreview on it against the fakes."""
 
-    def __init__(self, repo):
+    def __init__(self, repo, spec: Path | None = None):
         self.repo = repo
-        self.path = repo.prepare()
+        if spec is None:
+            self.path = repo.prepare()
+            repo.write_prompt(self.path, cli.simplification_block())
+        else:
+            self.path = repo.prepare_spec(spec)
+            repo.write_spec_prompt(self.path, f"`{spec}`")
         self.name = self.path.name
-        repo.write_prompt(self.path, cli.simplification_block())
         (self.path / "claude-handoff.md").write_text("Handoff.\n")
         self.codex_log = repo.tmp / "codex-calls.jsonl"
         self.claude_log = repo.tmp / "claude-calls.jsonl"
@@ -131,6 +138,19 @@ def review(repo) -> Review:
     return Review(repo)
 
 
+def write_spec(folder: Path) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    spec = folder / "retry.md"
+    spec.write_text("# Retry plan\n\nRetry twice, then stop.\n")
+    return spec.resolve()
+
+
+@pytest.fixture
+def spec_review(repo) -> Review:
+    """A review of a spec outside the repo."""
+    return Review(repo, write_spec(repo.tmp / "specs"))
+
+
 def kill(pid: int) -> None:
     try:
         import os
@@ -172,7 +192,7 @@ def test_each_message_carries_what_its_step_needs(review):
     review.run()
     state = json.loads((review.path / "state.json").read_text())
     _, rebuttal, plan, _ = review.calls("claude")
-    header = (ROOT / "templates/runner/session-b-header.md").read_text()
+    header = (RELEASED / "runner/session-b-header.md").read_text()
     assert rebuttal["prompt"].startswith(header.rstrip("\n") + "\n\n")
     assert (
         f"First read `.reviews/{review.name}/claude-handoff.md` and "
@@ -191,6 +211,20 @@ def test_each_message_carries_what_its_step_needs(review):
     assert second["argv"][:3] == ["exec", "resume", SESSION]
 
 
+def test_a_review_started_on_0_3_0_runs_as_code(review):
+    path = review.path / "state.json"
+    state = json.loads(path.read_text())
+    del state["type"]
+    path.write_text(json.dumps(state))
+    result = review.run()
+    assert result.returncode == 0, result.stderr
+    header = (RELEASED / "runner/session-b-header.md").read_text()
+    rebuttal = review.calls("claude")[1]["prompt"]
+    assert rebuttal.startswith(header.rstrip("\n") + "\n\n")
+    step3 = cli.fill(cli.read_template("code/step3-claude-rebuttal"), state)
+    assert step3.rstrip("\n") in rebuttal
+
+
 def test_session_b_gets_the_repos_own_instruction_files(repo):
     repo.commit("CLAUDE.md", "Use tabs.\n```sh\nmake test\n```\n", "Add rules")
     (repo.path / "docs").mkdir()
@@ -203,7 +237,7 @@ def test_session_b_gets_the_repos_own_instruction_files(repo):
     result = review.run()
     assert result.returncode == 0, result.stderr
     rebuttal = review.calls("claude")[1]["prompt"]
-    template = (ROOT / "templates/runner/repo-instructions.md").read_text()
+    template = (RELEASED / "runner/repo-instructions.md").read_text()
     intro = template.split("{files}")[0].rstrip("\n")
     shown = "`CLAUDE.md`:\n\n````\nUse tabs.\n```sh\nmake test\n```\n````"
     assert intro + "\n\n" + shown + "\n\n" in rebuttal
@@ -1028,10 +1062,10 @@ def test_rank_describes_new_decisions_then_ranks_them_blind(stopped):
     result = ask(stopped, "rank", 1, words, **env)
     assert result.returncode == 0, result.stderr
     describe = claude_call(stopped, "new-decision-r2")
-    assert (
-        "under the heading `### Decision 3: <title>`" in (describe["prompt"])
+    template = (RELEASED / "runner/new-decision.md").read_text()
+    assert describe["prompt"] == (
+        template.replace("{next}", "3").rstrip("\n") + f"\n\n{words}\n"
     )
-    assert describe["prompt"].endswith(words + "\n")
     sent = stopped.calls("codex")[-1]["stdin"]
     assert sent.endswith(
         "### Decision 3: Naming\nFAKE-NEW-DESCRIPTION\n\n"
@@ -1092,7 +1126,7 @@ def test_finalize_records_the_plan_and_a_later_finalize_replaces_it(
         f"/xreview:code-implement {stopped.name}.\n"
     )
     finalize = claude_call(stopped, "finalize-1")
-    template = (ROOT / "templates/runner/finalize.md").read_text()
+    template = (RELEASED / "runner/finalize.md").read_text()
     assert finalize["prompt"] == (
         template.rstrip("\n") + "\n\nTake option 1 everywhere.\n"
     )
@@ -1119,10 +1153,10 @@ def test_a_plan_over_15_groups_is_held_until_the_developer_chooses(stopped):
     result = ask(stopped, "finalize", 2, "1, proceed", **env)
     assert result.returncode == 0, result.stderr
     after = claude_call(stopped, "finalize-2")
-    assert after["prompt"].startswith(
-        "Your last Decided Plan has 16 groups, more than 15"
+    template = (RELEASED / "runner/finalize-after-hold.md").read_text()
+    assert after["prompt"] == (
+        template.replace("{count}", "16").rstrip("\n") + "\n\n1, proceed\n"
     )
-    assert after["prompt"].endswith("The developer's answer:\n\n1, proceed\n")
     decided = stopped.path / "decided-plan.md"
     assert decided.read_text() == plan_with(16)
     assert stopped.headings().count("Decided Plan") == 1
@@ -1304,22 +1338,28 @@ def test_a_retried_operation_keeps_its_numbers(stopped):
 # --- what Session B may read -------------------------------------------------
 
 
-def other_scratch(review, name: str) -> Path:
-    """A file in another session's scratch folder for this repo."""
+def other_scratch_folder(repo) -> Path:
+    """Another session's scratch folder for this repo, which Session B's
+    turns block."""
     import os as _os
 
     from xreview.providers import claude as _claude
 
-    root = Path(review.repo.env["CLAUDE_CODE_TMPDIR"]).resolve()
+    root = Path(repo.env["CLAUDE_CODE_TMPDIR"]).resolve()
     folder = (
         root
         / f"claude-{_os.getuid()}"
-        / _claude.slug(review.repo.path.resolve())
+        / _claude.slug(repo.path.resolve())
         / "33333333-3333-4333-8333-333333333333"
         / "scratchpad"
     )
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / name
+    return folder
+
+
+def other_scratch(review, name: str) -> Path:
+    """A file in another session's scratch folder for this repo."""
+    path = other_scratch_folder(review.repo) / name
     path.write_text("x\n")
     return path
 
@@ -1548,3 +1588,112 @@ def test_a_ranking_round_with_only_its_copy_finished_is_dropped(review):
     )
     assert "Question 1 for Codex was dropped" in moved.stderr
     assert "finished after all" not in moved.stderr
+
+
+# --- spec reviews ------------------------------------------------------------
+
+
+def edit_plan(edits: int) -> str:
+    items = "\n".join(
+        f"### Edit {i}: Section {i}\n- Change: say {i}"
+        for i in range(1, edits + 1)
+    )
+    return (
+        "## User decisions\n1. First → option 1 — default accepted\n\n"
+        f"## Revise now — edits in order, one per section\n{items}\n\n"
+        "## Deferred to implementation\n- none\n\n## Dropped\n- none"
+    )
+
+
+def test_a_spec_review_sends_the_spec_prompts(spec_review):
+    result = spec_review.run()
+    assert result.returncode == 0, result.stderr
+    state = json.loads((spec_review.path / "state.json").read_text())
+    _, rebuttal, plan, _ = spec_review.calls("claude")
+    assert rebuttal["prompt"].startswith(
+        "You are Session B, a fresh Claude session in a cross-model spec "
+        "review."
+    )
+    step3 = cli.read_template("spec/step3-claude-rebuttal").rstrip("\n")
+    assert rebuttal["prompt"].endswith(f"{step3}\n\nFAKE-CODEX-REVIEW\n")
+    step5 = cli.read_template("spec/step5-claude-plan").rstrip("\n")
+    assert plan["prompt"] == f"{step5}\n\nFAKE-CODEX-RESPONSE\n"
+    first, second = spec_review.calls("codex")
+    assert (
+        first["stdin"] == (spec_review.path / "reviewer-prompt.md").read_text()
+    )
+    assert second["stdin"] == cli.compose(
+        ["spec/step4-reviewer-response"], state, "FAKE-REBUTTAL"
+    )
+    assert spec_review.headings() == HEADINGS
+
+
+def test_a_spec_finalize_records_any_number_of_edits_without_a_hold(
+    spec_review,
+):
+    answers = {
+        **ANSWERS["claude"],
+        "finalize-1": edit_plan(16),
+        "finalize-2": edit_plan(1),
+    }
+    env = {"FAKE_CLAUDE_ANSWERS": json.dumps(answers)}
+    assert spec_review.run(**env).returncode == 0
+    result = ask(spec_review, "finalize", 1, "Defaults for the rest.", **env)
+    assert result.returncode == 0, result.stderr
+    decided = spec_review.path / "decided-plan.md"
+    assert decided.read_text() == edit_plan(16)
+    assert result.stdout == (
+        f"Decided plan: {decided} (16 edits). To revise the spec, run "
+        f"/xreview:spec-revise {spec_review.name}.\n"
+    )
+    finalize = claude_call(spec_review, "finalize-1")
+    template = cli.read_template("spec/finalize").rstrip("\n")
+    assert finalize["prompt"] == f"{template}\n\nDefaults for the rest.\n"
+    assert spec_review.run_state()["held"] is None
+    result = ask(spec_review, "finalize", 2, "Only the first.", **env)
+    assert "(1 edit). To revise the spec" in result.stdout
+
+
+def test_edits_are_counted_only_under_revise_now():
+    from xreview import runner
+
+    plan = edit_plan(3) + "\n\n## Notes\n### Edit 9: not counted"
+    assert runner.edits(plan) == 3
+    assert runner.groups(plan) == 0
+
+
+def test_the_spec_stays_readable_to_session_b_in_a_blocked_folder(repo):
+    spec = write_spec(other_scratch_folder(repo))
+    neighbor = spec.with_name("neighbor.md")
+    neighbor.write_text("x\n")
+    review = Review(repo, spec)
+    assert review.run().returncode == 0
+    for call in review.calls("claude")[1:]:  # every Session B turn
+        assert readable(call, spec)
+        assert not readable(call, neighbor)
+
+
+def test_a_spec_changed_before_a_call_stops_the_run(spec_review):
+    spec = Path(
+        json.loads((spec_review.path / "state.json").read_text())["spec"]
+    )
+    spec.write_text("Edited after prepare.\n")
+    result = spec_review.run()
+    assert result.returncode == 1
+    assert "The spec has changed since the review started" in result.stderr
+    assert spec_review.counts() == (0, 0)
+
+
+def test_a_spec_changed_during_a_call_rejects_its_answer(spec_review):
+    spec = Path(
+        json.loads((spec_review.path / "state.json").read_text())["spec"]
+    )
+    cases = json.dumps({"rebuttal": "edit_spec"})
+    result = spec_review.run(FAKE_CLAUDE_CASES=cases, FAKE_SPEC=str(spec))
+    assert result.returncode == 3, result.stderr
+    assert "The spec has changed since the review started" in result.stderr
+    assert "copy that file back to" in result.stderr
+    assert "## Step 3 — Claude rebuttal (FAILED)" in spec_review.transcript()
+    shutil.copyfile(spec_review.path / "spec-reviewed.md", spec)
+    result = spec_review.run()
+    assert result.returncode == 0, result.stderr

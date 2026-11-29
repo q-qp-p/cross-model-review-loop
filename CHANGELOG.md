@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on **Keep a Changelog** (https://keepachangelog.com/en/1.1.0/),
 and this project adheres to **Semantic Versioning** (https://semver.org/).
 
+## [0.4.0] - 2026-11-28
+
+### Added
+
+- **Spec review** — `/xreview:spec-review <spec-path>` runs the Claude and Codex debate on one spec, against the code it builds on, with the developer's spec review prompts. The spec can be tracked or untracked, in the repo or in another folder or repo. A copy saved at the start is what the review covers, and a change to the spec, HEAD or a tracked file ends its stops.
+- **`/xreview:spec-resume <review-name>`** — Picks up a spec review from any conversation.
+- **`/xreview:spec-revise <review-name>`** — Makes the Decided Plan's edits to the spec, adds its deferred items, and records Final Changes. It never stages or commits.
+- **`xreview prepare --spec <path>`** — Starts a spec review from the command line.
+
+### Changed
+
+- **Reviews record their type** — `state.json` has a `type`. A review started on 0.3.0 has none and runs as a code review.
+
 ## [0.3.0] - 2026-11-18
 
 ### Added
@@ -62,3 +75,4 @@ Guidelines:
 [0.1.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.1.0
 [0.2.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.2.0
 [0.3.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.3.0
+[0.4.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.4.0

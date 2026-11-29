@@ -5,8 +5,9 @@ starting) | not_signed_in (refused before writing anything) |
 error_after_work (fails after a tool call) | no_result | wrong_session |
 empty | timeout (sleeps) | mode_default (Auto switches off after startup,
 as when it isn't available) | sandbox_broken (the shell command fails to
-start its sandbox) | edit_tracked (edits a.txt) | slow (a tool call, then
-a second's wait) | refused_tools (two refused tool calls and a failed one).
+start its sandbox) | edit_tracked (edits a.txt) | edit_spec (appends to
+the file FAKE_SPEC names) | slow (a tool call, then a second's wait) |
+refused_tools (two refused tool calls and a failed one).
 
 The answer is FAKE_CLAUDE_TEXT if set, else "FAKE-CLAUDE-ANSWER". A
 preflight prompt (it names the sandbox mark) gets a Bash call that prints
@@ -209,6 +210,9 @@ if case == "timeout":
     time.sleep(60)
 if case == "edit_tracked":
     Path("a.txt").write_text("changed by Claude\n")
+if case == "edit_spec":
+    with Path(os.environ["FAKE_SPEC"]).open("a") as f:
+        f.write("Changed by Claude.\n")
 
 time.sleep(float(for_step("FAKE_CLAUDE_SLEEPS", 0)))
 answer = for_step(

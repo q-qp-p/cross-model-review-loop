@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/betsyhcamp/xreview/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/betsyhcamp/xreview/actions/workflows/ci.yml) ![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg) [![License: MIT](https://img.shields.io/badge/license-MIT-cyan.svg)](LICENSE)
 
-`xreview` is a Claude Code plugin that runs a code review debate between Claude and Codex, with no copying and pasting between them. You start it from the Claude session that wrote the code, and you stay in that session throughout: at each stop you talk to both reviewers through it, at your desk or from your phone. You decide on the open items that couldn't be resolved during the review. For each open decision, Claude and Codex come up with solutions and rank them independently, and Claude merges them into one ranked set, saying when it's a coin flip or there's genuinely only one good solution. You then finalize a plan, and Claude implements it as a small series of commits.
+`xreview` is a Claude Code plugin that runs a review debate between Claude and Codex, on committed code or on a spec, with no copying and pasting between them. You start it from the Claude session that wrote the code or the spec, and you stay in that session throughout: at each stop you talk to both reviewers through it, at your desk or from your phone. You decide on the open items that couldn't be resolved during the review. For each open decision, Claude and Codex come up with solutions and rank them independently, and Claude merges them into one ranked set, saying when it's a coin flip or there's genuinely only one good solution. You then finalize a plan, and Claude implements it as a small series of commits, or, for a spec, makes the plan's edits to the spec.
 
 Every message sent to either reviewer, and every answer `xreview` accepts, is kept word for word in a Markdown transcript inside your project.
 
@@ -20,6 +20,8 @@ Then the review stops for you, usually 20 to 30 minutes after it started, and Se
 
 Session A only carries messages. It never reads the debate or looks into your questions, so its context stays small for implementing the fixes.
 
+A spec review runs the same way, on one spec file. See [Reviewing a spec](#reviewing-a-spec).
+
 ## Requirements
 
 - **Claude Code, logged in**, in the terminal or the VS Code extension.
@@ -27,7 +29,7 @@ Session A only carries messages. It never reads the debate or looks into your qu
 - **Claude Code's sandbox and Auto mode.** Session B runs only inside the sandbox, in Auto mode. `xreview` checks both before Codex's review starts, including that the sandbox refuses a write to the repo, and stops with instructions if either is missing. On Linux, the sandbox needs `bubblewrap` and `socat`.
 - **Codex CLI, logged in.** Codex's model and reasoning effort come from your own `~/.codex/config.toml`; `xreview` doesn't override them.
 - **Python 3.10 or later**, with nothing to install: the runner uses only the standard library. The launcher, `bin/xreview`, runs the first suitable Python it finds.
-- **git**. Reviews cover committed changes only.
+- **git**. A code review covers committed changes only. A spec review covers one spec file, against the code as committed.
 - **macOS or Linux including WSL**. Windows isn't supported. Only macOS has been tested end to end.
 
 ## Install
@@ -98,6 +100,24 @@ Run `/xreview:code-implement <name>` in Session A, or in a fresh session if Sess
 
 It never pushes. `git log --oneline <reviewed head>..HEAD` lists exactly the review's commits.
 
+## Reviewing a spec
+
+In the session that wrote the spec, run `/xreview:spec-review <spec path>`, with any of code review's options. The review runs as a code review does, with the same stops, but the reviewers review the spec against the code in this repository, and the plan lists edits to the spec.
+
+- **Where the spec can be.** One file, tracked or untracked, in this repository or in another folder or repository. Start the review from the code's repository. The path can be relative to Session A's folder or start with `~`.
+- **What's frozen.** Until `spec-revise`, don't commit, change tracked files or edit the spec. A change ends the review's stops, and one made while a reviewer is working rejects that reviewer's answer. A tracked spec's uncommitted edits don't block the start: the review covers the spec as it is on disk.
+- **The saved copy.** At the start, `xreview` saves the spec as `.reviews/<name>/spec-reviewed.md`. It's what the review covers, and for an untracked spec it's the only undo. If the spec changes during the review, copy that file back to keep the review.
+- **Revising the spec.** `/xreview:spec-revise <name>`, in Session A or a fresh session, makes the Decided Plan's edits, adds the plan's deferred items to the spec, and records Final Changes in the transcript. It never stages or commits, so commit a tracked spec yourself. `diff .reviews/<name>/spec-reviewed.md <spec path>` shows every change. In Auto mode it edits a spec outside the repository without asking. In Edit automatically mode, Claude Code asks first, because the spec is outside the session's folder: allow it, or add the folder with `/add-dir`.
+
+### Reviewing a spec while you keep working
+
+To keep working in the repo during a spec review, run the review in a separate git worktree. It has its own HEAD and files, so the freeze applies there and not to your main folder.
+
+1. `git worktree add ../<repo>-<spec> -b <branch> <commit>`, from the commit the spec should be reviewed against.
+2. Set up the worktree's environment first, such as `uv sync`. A new worktree has no `.venv`, and the reviewers have no network to build one, so without it they can't run the tests.
+3. Open the session that writes the spec in the worktree folder, and start the review there.
+4. Before `git worktree remove`, move an untracked spec written inside it, and copy `.reviews/<name>/` to keep the transcript. Removing the worktree removes both.
+
 ## Running unattended and from your phone
 
 Session A runs an `xreview` command for every step you take, and each review step runs in the background. For that to work without stopping at each command, and from your phone:
@@ -124,7 +144,7 @@ With a phone connected, Session A sends each report, long answer or Decided Plan
 ## While a review runs
 
 - **Progress.** Every 30 seconds the runner prints a line such as `xreview: Codex still working — 2m 30s, 4 commands run`. Ask Session A where things stand at any time.
-- **Don't change tracked files or commit until implementation starts.** The review covers the code as committed. A change to a tracked file, or a commit, ends the review's stops, and one made while a reviewer is working also rejects that reviewer's answer. **Untracked files are fine.** You can ask Session A for a research spike, for example, during a review or at a stop. It works in its own scratchpad unless you name a place, which keeps the spike out of the repo the reviewers read.
+- **Don't change tracked files or commit until implementation starts.** The review covers the code as committed. In a spec review, don't edit the spec either, until `spec-revise`. A change to a tracked file, or a commit, ends the review's stops, and one made while a reviewer is working also rejects that reviewer's answer. **Untracked files are fine.** You can ask Session A for a research spike, for example, during a review or at a stop. It works in its own scratchpad unless you name a place, which keeps the spike out of the repo the reviewers read.
 - **Interruptions.** Each reviewer call has a 40-minute limit. If a call is interrupted, `xreview` never sends it again by itself, because the reviewer may already have answered. When an interrupted reviewer finished anyway, its answer is used. Otherwise the step is reported as uncertain, and saying "retry" sends it again. At a stop, if you ask for something else instead, the uncertain question is dropped, with nothing resent.
 - **If Session A closes,** the review stops. Run `/xreview:code-resume <name>` in any session to pick it up from the last finished step.
 - **Keeping your Mac awake.** While any `xreview` command runs, the Mac is kept from sleeping. At a stop it's kept awake for 1.5 hours after the last command, or until Session A closes. A Mac with its lid closed on battery still sleeps.

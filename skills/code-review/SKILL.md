@@ -18,4 +18,4 @@ First run `xreview prompt --template shared/protocol` and follow it.
 2. Run `xreview prompt <name> --template code/reviewer-prompt-guide` and follow it. Write the prompt to `.reviews/<name>/reviewer-prompt.md`. The file contains only the prompt, with no preamble.
 3. Run `xreview prompt <name> --template code/claude-handoff-guide` and follow it. Write the handoff to `.reviews/<name>/claude-handoff.md`.
 4. Run `xreview check <name>`. If the prompt check fails, rewrite `reviewer-prompt.md` so it contains the Simplification block word for word, and run the check again. If it still fails, or another check fails, show the failure and stop.
-5. Run `xreview prompt --template shared/messenger` and follow it for the rest of this review, starting the review with `xreview run <name>`, plus any of those options that were passed.
+5. Run `xreview prompt <name> --template shared/messenger` and follow it for the rest of this review, starting the review with `xreview run <name>`, plus any of those options that were passed.

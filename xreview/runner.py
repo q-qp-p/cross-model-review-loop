@@ -54,6 +54,21 @@ OPERATIONS = {
     "finalize": "Finalize {n}",
 }
 GROUP_LIMIT = 15  # more groups than this is held for the developer (D15)
+# Each review type's own prompts, named in full so a test finds them all.
+STEP_TEMPLATES = {
+    "code": {
+        "rebuttal": "code/step3-claude-rebuttal",
+        "response": "code/step4-reviewer-response",
+        "plan": "code/step5-claude-plan",
+        "finalize": "code/finalize",
+    },
+    "spec": {
+        "rebuttal": "spec/step3-claude-rebuttal",
+        "response": "spec/step4-reviewer-response",
+        "plan": "spec/step5-claude-plan",
+        "finalize": "spec/finalize",
+    },
+}
 DECIDED_PLAN = "Decided Plan"
 # The repo's own instruction files that go to Session B, which loads no
 # CLAUDE.md itself, when they're tracked at the repo root.
@@ -85,15 +100,23 @@ def listing(numbers: list[int]) -> str:
     return f"{plural} {and_list(numbers)}"
 
 
-def groups(plan: str) -> int:
-    """The `### Group` headings under Implement now."""
-    start = re.search(r"^## Implement now.*$", plan, re.M)
+def counted(plan: str, section: str, heading: str) -> int:
+    """The `### <heading>` headings under the plan's `## <section>`."""
+    start = re.search(rf"^## {section}.*$", plan, re.M)
     if not start:
         return 0
     rest = plan[start.end() :]
     end = re.search(r"^## ", rest, re.M)
-    section = rest[: end.start()] if end else rest
-    return len(re.findall(r"^### Group\b", section, re.M))
+    found = rest[: end.start()] if end else rest
+    return len(re.findall(rf"^### {heading}\b", found, re.M))
+
+
+def groups(plan: str) -> int:
+    return counted(plan, "Implement now", "Group")
+
+
+def edits(plan: str) -> int:
+    return counted(plan, "Revise now", "Edit")
 
 
 def join(*parts: str) -> str:
@@ -198,6 +221,8 @@ class Runner:
         # Finishing a dropped operation: no new reviewer calls.
         self.offline = False
         self.state = transcript.read_state(self.review)
+        self.kind = cli.review_type(self.state)
+        self.steps = STEP_TEMPLATES[self.kind]
         self.st = self.load()
 
     # --- state ---------------------------------------------------------------
@@ -222,7 +247,7 @@ class Runner:
         write_atomic(self.review / STATE, json.dumps(self.st, indent=2) + "\n")
 
     def template(self, name: str, **fields: str) -> str:
-        """A template with {base} and {head} filled, plus {name} and any
+        """A template filled for this review's type, plus {name} and any
         fields given. Only templates are filled, never a reviewer's text
         or the developer's words."""
         text = cli.fill(cli.read_template(name), self.state)
@@ -232,15 +257,18 @@ class Runner:
 
     def shared_paths(self) -> list[Path]:
         """Paths Session B may read even where other agents' records are
-        blocked: the absolute paths the handoff names, and those named in
-        the developer's words so far. Naming a file shares it."""
+        blocked: a spec review's spec, the absolute paths the handoff names,
+        and those named in the developer's words so far. Naming a file
+        shares it."""
+        found: list[Path] = []
+        if self.kind == "spec":
+            found.append(Path(self.state["spec"]))
         texts = []
         handoff = self.review / "claude-handoff.md"
         if handoff.exists():
             texts.append(handoff.read_text(encoding="utf-8"))
         for words in sorted((self.review / "messages").glob("*-words.md")):
             texts.append(words.read_text(encoding="utf-8"))
-        found: list[Path] = []
         for text in texts:
             for match in NAMED_PATH.findall(text):
                 path = Path(os.path.expanduser(match.rstrip(".,:;!?")))
@@ -431,7 +459,7 @@ class Runner:
             return self.codex_accept(self.st["steps"][key], *found)
         if self.offline:
             raise NeedsCall(received)
-        problems = cli.tree_problems(self.state)
+        problems = cli.tree_problems(self.review, self.state)
         if problems:
             raise cli.CheckFailed("\n".join(problems))
         if resend:
@@ -516,7 +544,7 @@ class Runner:
             return self.claude_accept(self.st["steps"][key], found)
         if self.offline:
             raise NeedsCall(label)
-        problems = cli.tree_problems(self.state)
+        problems = cli.tree_problems(self.review, self.state)
         if problems:
             raise cli.CheckFailed("\n".join(problems))
         first = not self.st["claude_started"]
@@ -584,7 +612,7 @@ class Runner:
     def check_tree(self, rec: dict, run_dir: Path, who: str) -> None:
         """The tree check after a call: an answer given while HEAD moved or
         a tracked file changed is rejected, as a known failure."""
-        changed = cli.tree_changes(self.state)
+        changed = cli.tree_changes(self.review, self.state)
         if changed:
             rec["status"] = FAILED
             self.save()
@@ -595,7 +623,7 @@ class Runner:
     def fail(
         self, rec: dict, run_dir: Path, error: Exception, who: str
     ) -> None:
-        changed = cli.tree_changes(self.state)
+        changed = cli.tree_changes(self.review, self.state)
         uncertain = isinstance(error, procs.CallUncertain)
         rec["status"] = UNCERTAIN if uncertain else FAILED
         self.save()
@@ -661,9 +689,9 @@ class Runner:
             self.save()
         alone = self.st.get("no_decision_rounds", False)
         if not self.st["steps"].get("run:codex-review"):
-            problems = cli.tree_problems(self.state) + cli.prompt_problems(
+            problems = cli.tree_problems(
                 self.review, self.state
-            )
+            ) + cli.prompt_problems(self.review, self.state)
             if problems:
                 raise cli.CheckFailed("\n".join(problems))
         self.setup_check()
@@ -681,20 +709,18 @@ class Runner:
                 self.template("runner/session-b-header"),
                 self.template("runner/first-turn"),
                 *self.repo_instructions(),
-                self.template("code/step3-claude-rebuttal"),
+                self.template(self.steps["rebuttal"]),
                 feedback,
             ),
             "messages/03-rebuttal.md",
         )
         response = self.codex_step(
             "run:codex-response",
-            cli.compose(
-                ["code/step4-reviewer-response"], self.state, rebuttal
-            ),
+            cli.compose([self.steps["response"]], self.state, rebuttal),
             REBUTTAL_SENT,
             CODEX_RESPONSE,
         )
-        parts = [self.template("code/step5-claude-plan"), response]
+        parts = [self.template(self.steps["plan"]), response]
         if alone:
             parts.append(self.template("runner/plan-part4-alone"))
         plan = self.claude_step(
@@ -1250,20 +1276,21 @@ class Runner:
 
     def finalize(self, op: dict) -> None:
         """A numbered Finalize turn. Its plan replaces decided-plan.md, and
-        every version stays in the transcript, unless it has more than 15
-        groups: then it's held as a draft for the developer to choose
-        what to do, and their answer goes to the next Finalize."""
+        every version stays in the transcript, unless a code review's plan
+        has more than 15 groups: then it's held as a draft for the
+        developer to choose what to do, and their answer goes to the next
+        Finalize."""
         words = self.path(op["words"]).read_text(encoding="utf-8")
         held = self.st["held"]
         if held:
             prompt = join(
                 self.template(
-                    "runner/finalize-after-hold", count=str(held["groups"])
+                    "code/finalize-after-hold", count=str(held["groups"])
                 ),
                 words,
             )
         else:
-            prompt = join(self.template("runner/finalize"), words)
+            prompt = join(self.template(self.steps["finalize"]), words)
         out = f"messages/finalize-{op['n']}.md"
         plan = self.claude_step(
             f"finalize-{op['n']}:claude",
@@ -1281,11 +1308,9 @@ class Runner:
                     "again to ask Claude for the plan."
                 )
             plan = self.path(held["file"]).read_text(encoding="utf-8")
-        else:
-            count = groups(plan)
-            if count > GROUP_LIMIT:
-                self.hold(op, out, count)
-                return
+        elif self.kind == "code" and groups(plan) > GROUP_LIMIT:
+            self.hold(op, out, groups(plan))
+            return
         self.record_plan(plan)
 
     def hold(self, op: dict, draft: str, count: int) -> None:
@@ -1315,6 +1340,14 @@ class Runner:
         )
         self.st["held"] = None
         self.save()
+        if self.kind == "spec":
+            count = edits(plan)
+            print(
+                f"Decided plan: {Path.cwd() / path} ({count} "
+                f"edit{'' if count == 1 else 's'}). To revise the spec, run "
+                f"/xreview:spec-revise {self.name}."
+            )
+            return
         print(
             f"Decided plan: {Path.cwd() / path} ({groups(plan)} groups). "
             f"To implement it, run /xreview:code-implement {self.name}."

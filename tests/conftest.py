@@ -143,6 +143,28 @@ class Repo:
         (review,) = set((self.path / ".reviews").glob("*")) - before
         return review
 
+    def prepare_spec(self, spec: Path, *args: str) -> Path:
+        """Run prepare --spec; return the review folder."""
+        before = set((self.path / ".reviews").glob("*"))
+        result = self.xreview("prepare", "--spec", str(spec), *args)
+        assert result.returncode == 0, result.stderr
+        (review,) = set((self.path / ".reviews").glob("*")) - before
+        return review
+
+    def write_spec_prompt(
+        self, review: Path, named: str, sections: list[str] | None = None
+    ) -> None:
+        """A spec review's prompt: the guide's sections, or those given, and
+        the spec named as named."""
+        from xreview import cli
+
+        parts = cli.spec_sections() if sections is None else sections
+        (review / "reviewer-prompt.md").write_text(
+            f"Review the spec {named}\n\n"
+            + "\n\n".join(parts)
+            + "\n\nYou have read-only access.\n"
+        )
+
     def write_prompt(
         self, review: Path, block: str, shas: tuple[str, ...] | None = None
     ) -> None:
