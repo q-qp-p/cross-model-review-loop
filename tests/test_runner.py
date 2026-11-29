@@ -1991,3 +1991,252 @@ def test_a_spec_changed_during_both_calls_rejects_both(spec_review):
     text = spec_review.transcript()
     assert "## Step 2 — Codex review (FAILED)" in text
     assert f"## {OWN} (FAILED)" in text
+
+
+# --- a first review that ends badly, and recovering both ---------------------
+
+KEPT_CLAUDE = (
+    "Claude's own review finished and is kept, so a retry sends only "
+    "Codex's review."
+)
+KEPT_CODEX = (
+    "Codex's review finished and is kept, so a retry sends only Claude's "
+    "own review."
+)
+
+
+def codex_reviews(review) -> list[dict]:
+    return [
+        c
+        for c in review.calls("codex")
+        if "codex-review" in c["argv"][c["argv"].index("-o") + 1]
+    ]
+
+
+def both_pids(review, besides: tuple = ()) -> tuple[int, int]:
+    """The processes of both first reviews, once both are recorded and
+    aren't among besides."""
+
+    def found():
+        pids = tuple(review.step(k).get("pid") for k in (CODEX, OWN_STEP))
+        return pids if all(p and p not in besides for p in pids) else None
+
+    return wait_for(found)
+
+
+CODEX, OWN_STEP = "run:codex-review", "run:own-review"
+
+
+@pytest.mark.parametrize(
+    "who, case, code",
+    [
+        ("codex", "exit", 3),
+        ("codex", "incomplete", 4),
+        ("claude", "startup_fail", 3),
+        ("claude", "error_after_work", 4),
+    ],
+)
+def test_one_first_review_ending_badly_keeps_the_other(
+    review, who, case, code
+):
+    if who == "codex":
+        env = {"FAKE_CODEX_CASES": json.dumps({"codex-review": case})}
+    else:
+        env = {"FAKE_CLAUDE_CASES": json.dumps({"own-review": case})}
+    result = review.run(**env)
+    assert result.returncode == code, result.stderr
+    kept = KEPT_CLAUDE if who == "codex" else KEPT_CODEX
+    assert result.stderr.rstrip("\n").endswith(kept)
+    other = OWN_STEP if who == "codex" else CODEX
+    assert review.step(other)["status"] == "done"
+    result = review.run(*(["--retry-uncertain"] if code == 4 else []))
+    assert result.returncode == 0, result.stderr
+    sent = {
+        "codex": len(codex_reviews(review)),
+        "claude": len(own_calls(review)),
+    }
+    assert sent == (
+        {"codex": 2, "claude": 1}
+        if who == "codex"
+        else {"codex": 1, "claude": 2}
+    )
+
+
+@pytest.mark.parametrize(
+    "codex_case, claude_case, code",
+    [
+        ("exit", "startup_fail", 3),
+        ("exit", "error_after_work", 4),
+        ("incomplete", "startup_fail", 4),
+    ],
+)
+def test_both_first_reviews_ending_badly_are_both_named(
+    review, codex_case, claude_case, code
+):
+    result = review.run(
+        FAKE_CODEX_CASES=json.dumps({"codex-review": codex_case}),
+        FAKE_CLAUDE_CASES=json.dumps({"own-review": claude_case}),
+    )
+    assert result.returncode == code, result.stderr
+    named = [
+        re.search(rf"{who} call (failed|is uncertain)", result.stderr)
+        for who in ("Codex", "Claude")
+    ]
+    assert all(named) and named[0].start() < named[1].start()
+    assert "finished and is kept" not in result.stderr
+
+
+def test_both_reviewers_left_running_by_a_dead_runner_are_waited_for(review):
+    sleeps = {
+        "FAKE_CODEX_SLEEPS": json.dumps({"codex-review": 2}),
+        "FAKE_CLAUDE_SLEEPS": json.dumps({"own-review": 4}),
+    }
+    runner = review.background(**sleeps)
+    both_pids(review)
+    kill(runner.pid)
+    runner.wait()
+    result = review.run(**sleeps)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("from an earlier run; waiting for it") == 2
+    assert len(codex_reviews(review)) == 1 and len(own_calls(review)) == 1
+    assert review.headings() == HEADINGS
+
+
+def test_a_stop_signal_during_the_first_reviews_kills_both(
+    review, process_gone
+):
+    sleeps = {
+        "FAKE_CODEX_SLEEPS": json.dumps({"codex-review": 30}),
+        "FAKE_CLAUDE_SLEEPS": json.dumps({"own-review": 30}),
+    }
+    runner = review.background(**sleeps)
+    killed = both_pids(review)
+    runner.send_signal(signal.SIGTERM)
+    _, stderr = runner.communicate(timeout=15)
+    assert runner.returncode == 4, stderr
+    assert "Traceback" not in stderr
+    assert all(process_gone(pid) for pid in killed)
+    assert not (review.path / "run.lock").exists()
+    text = review.transcript()
+    assert "## Step 2 — Codex review (UNCERTAIN)" in text
+    assert f"## {OWN} (UNCERTAIN)" in text
+    before = review.counts()
+    assert review.run().returncode == 4
+    assert review.counts() == before
+    quick = {
+        "FAKE_CODEX_SLEEPS": json.dumps({"codex-review": 2}),
+        "FAKE_CLAUDE_SLEEPS": json.dumps({"own-review": 2}),
+    }
+    retry = review.background("--retry-uncertain", **quick)
+    from xreview import procs
+
+    pids = both_pids(review, besides=killed)
+    starts = [review.step(k)["started"] for k in (CODEX, OWN_STEP)]
+    assert all(procs.alive(p, s) for p, s in zip(pids, starts))
+    assert retry.wait(timeout=60) == 0
+    assert review.headings()[-5:-3] == [
+        "Step 2 — Codex review (attempt 2)",
+        OWN,
+    ]
+
+
+def test_a_plain_rerun_keeps_an_answer_while_the_other_has_none(
+    review, process_gone
+):
+    sleeps = {
+        "FAKE_CODEX_SLEEPS": json.dumps({"codex-review": 30}),
+        "FAKE_CLAUDE_SLEEPS": json.dumps({"own-review": 2}),
+    }
+    runner = review.background(**sleeps)
+    codex, claude = both_pids(review)
+    kill(runner.pid)
+    runner.wait()
+    kill(codex)
+    assert process_gone(codex) and process_gone(claude, wait=15)
+    before = review.counts()
+    result = review.run()
+    assert result.returncode == 4, result.stderr
+    assert result.stderr.rstrip("\n").endswith(KEPT_CLAUDE)
+    assert review.step(OWN_STEP)["status"] == "done"
+    assert review.step(OWN_STEP)["held"] is True
+    assert review.counts() == before
+
+
+def test_with_one_earlier_reviewer_still_running_the_other_is_resent_after(
+    review, process_gone
+):
+    runner = review.background(
+        FAKE_CODEX_SLEEPS=json.dumps({"codex-review": 4}),
+        FAKE_CLAUDE_SLEEPS=json.dumps({"own-review": 30}),
+    )
+    _, claude = both_pids(review)
+    wait_for(lambda: own_calls(review))  # it has logged its call
+    kill(runner.pid)
+    runner.wait()
+    kill(claude)
+    assert process_gone(claude)
+    result = review.run("--retry-uncertain")
+    assert result.returncode == 0, result.stderr
+    assert (
+        "Codex is still working on Step 2 — Codex review from an earlier run"
+        in result.stderr
+    )
+    assert len(codex_reviews(review)) == 1 and len(own_calls(review)) == 2
+    assert review.step(OWN_STEP)["began"] >= review.step(CODEX)["ended"]
+
+
+def test_a_crash_before_claudes_own_review_starts_leaves_it_uncertain(review):
+    prompt = review.path / "reviewer-prompt.md"
+    prompt.write_text(prompt.read_text() + f"\n{MARK}\n")
+    env = first_reviews_env(
+        review, FAKE_CODEX_SLEEPS=json.dumps({"codex-review": 2})
+    )
+    crash = {"XREVIEW_TEST_CRASH": "run:own-review:before"}
+    assert review.run(**crash, **env).returncode == 137
+    assert own_calls(review) == []
+    unsent = review.step(OWN_STEP)["session"]
+    result = review.run(**env)
+    assert result.returncode == 4, result.stderr
+    assert "from an earlier run; waiting for it to finish" in result.stderr
+    assert result.stderr.rstrip("\n").endswith(KEPT_CODEX)
+    result = review.run("--retry-uncertain", **env)
+    assert result.returncode == 0, result.stderr
+    (own,) = own_calls(review)
+    assert own["new"] and own["session"] != unsent
+    assert own["prompt"].startswith(resend_note())
+    assert own["leaks"] == {"readable": [], "in_prompt": False}
+    rebuttal = claude_call(review, "claude-rebuttal")
+    assert rebuttal["session"] == own["session"] and not rebuttal["new"]
+    assert len(codex_reviews(review)) == 1
+
+
+def test_a_stop_while_waiting_for_earlier_reviewers_kills_both(
+    review, process_gone
+):
+    sleeps = {
+        "FAKE_CODEX_SLEEPS": json.dumps({"codex-review": 30}),
+        "FAKE_CLAUDE_SLEEPS": json.dumps({"own-review": 30}),
+    }
+    runner = review.background(**sleeps)
+    left = both_pids(review)
+    kill(runner.pid)
+    runner.wait()
+    log = review.repo.tmp / "rerun-stderr.txt"
+    with log.open("w") as err:
+        rerun = subprocess.Popen(
+            [str(XREVIEW), "run", review.name],
+            cwd=review.repo.path,
+            env=review.env(**sleeps),
+            stdout=subprocess.DEVNULL,
+            stderr=err,
+        )
+    wait_for(lambda: "waiting for it to finish" in log.read_text())
+    time.sleep(0.5)
+    rerun.send_signal(signal.SIGTERM)
+    assert rerun.wait(timeout=20) == 4
+    stderr = log.read_text()
+    assert "Traceback" not in stderr
+    assert all(process_gone(pid) for pid in left)
+    assert review.step(CODEX)["status"] == review.step(OWN_STEP)["status"]
+    assert review.step(CODEX)["status"] == "uncertain"
+    assert stderr.count("while waiting for") == 2

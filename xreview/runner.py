@@ -33,6 +33,13 @@ CODEX_REVIEW = "Step 2 — Codex review"
 OWN_REVIEW = "Step 2 — Claude's own review"
 # The two first reviews, which run side by side.
 CODEX_KEY, OWN_KEY = "run:codex-review", "run:own-review"
+# Added to a failure when the other first review finished, by the step kept.
+KEPT = {
+    OWN_KEY: "Claude's own review finished and is kept, so a retry sends "
+    "only Codex's review.",
+    CODEX_KEY: "Codex's review finished and is kept, so a retry sends only "
+    "Claude's own review.",
+}
 REBUTTAL = "Step 3 — Claude rebuttal"
 REBUTTAL_SENT = "Step 3 — Claude rebuttal — sent to Codex"
 CODEX_RESPONSE = "Step 4 — Codex response"
@@ -82,6 +89,13 @@ def crash(point: str) -> None:
     """Test hook: die abruptly at a named point, as a kill -9 would."""
     if os.environ.get("XREVIEW_TEST_CRASH") == point:
         os._exit(137)
+
+
+def stopped_waiting(stop: str, who: str, label: str) -> str:
+    return (
+        f"The runner was stopped ({stop}) while waiting for {who}, which "
+        f"was killed. {label} may have run."
+    )
 
 
 def write_atomic(path: Path, text: str) -> None:
@@ -417,8 +431,7 @@ class Runner:
                 rec["status"] = UNCERTAIN
                 self.save()
                 raise procs.CallUncertain(
-                    f"The runner was stopped ({exc}) while waiting for {who}, "
-                    f"which was killed. {rec['label']} may have run."
+                    stopped_waiting(str(exc), who, rec["label"])
                 ) from exc
         return finished(run_dir)
 
@@ -751,10 +764,10 @@ class Runner:
         """Send a step by itself and return its answer."""
         return ready.finish(procs.alone(ready.launch))
 
-    def side_by_side(self, ready: list[Ready]) -> None:
+    def side_by_side(self, ready: list[Ready]) -> dict[str, Exception]:
         """Send the steps together, each finished as its call ends. One
-        that ends badly leaves the others to finish; then its error is
-        raised, the first step's before the second's."""
+        that ends badly leaves the others to finish. Returns the error of
+        each that did, by step."""
         failed: dict[str, Exception] = {}
         launched: dict[procs.Call, Ready] = {}
 
@@ -778,9 +791,7 @@ class Runner:
             for call in calls.calls:
                 if call.stopped:
                     finish(call)
-        for step in ready:
-            if step.rec["key"] in failed:
-                raise failed[step.rec["key"]]
+        return failed
 
     def tree_check(self) -> None:
         """The tree check before a send: a problem stops the run before
@@ -929,10 +940,30 @@ class Runner:
 
     def first_reviews(self) -> str:
         """Codex's Step 2 review and Session B's own review, sent side by
-        side, with one tree check before. Returns Codex's review once both
-        are accepted."""
-        review, review_resend = self.codex_settle(CODEX_KEY)
-        own, own_resend = self.claude_settle(OWN_KEY)
+        side. Both steps are settled first: a reviewer an earlier run left
+        working is waited for, and a finished answer is used. Then, unless
+        one is uncertain without --retry-uncertain, whatever has no answer
+        is sent, with one tree check before. Returns Codex's review once
+        both are accepted."""
+        settled, failed = {}, {}
+        for key, settle in (
+            (CODEX_KEY, self.codex_settle),
+            (OWN_KEY, self.claude_settle),
+        ):
+            try:
+                settled[key] = settle(key)
+            except (procs.CallFailed, procs.CallUncertain) as exc:
+                failed[key] = exc
+                if isinstance(exc.__cause__, procs.Stopped):
+                    other = OWN_KEY if key == CODEX_KEY else CODEX_KEY
+                    killed = self.kill_earlier(other, str(exc.__cause__))
+                    if killed:
+                        failed[other] = killed
+                    raise self.first_failure(failed) from exc
+        if failed:
+            raise self.first_failure(failed)
+        review, review_resend = settled[CODEX_KEY]
+        own, own_resend = settled[OWN_KEY]
         ready = []
         if review is None or own is None:
             self.tree_check()
@@ -967,11 +998,51 @@ class Runner:
                     own_resend,
                 )
             )
-        self.side_by_side(ready)
+        failed = self.side_by_side(ready)
+        if failed:
+            raise self.first_failure(failed)
         self.release()
         return self.path(self.st["steps"][CODEX_KEY]["out"]).read_text(
             encoding="utf-8"
         )
+
+    def first_failure(self, failed: dict[str, Exception]) -> Exception:
+        """One error for the first reviews that ended badly, Codex's first:
+        uncertain if either is, otherwise failed. When only one did and the
+        other finished, it says the other is kept."""
+        messages = [
+            str(failed[k]) for k in (CODEX_KEY, OWN_KEY) if k in failed
+        ]
+        if len(failed) == 1:
+            (key,) = failed
+            other = OWN_KEY if key == CODEX_KEY else CODEX_KEY
+            if self.st["steps"].get(other, {}).get("status") == DONE:
+                messages.append(KEPT[other])
+        uncertain = any(
+            isinstance(exc, procs.CallUncertain) for exc in failed.values()
+        )
+        kind = procs.CallUncertain if uncertain else procs.CallFailed
+        return kind("\n".join(messages))
+
+    def kill_earlier(self, key: str, stop: str) -> Exception | None:
+        """On a stop while waiting for an earlier run's reviewer, the other
+        first review's reviewer, if still running, is killed too and its
+        step left uncertain."""
+        rec = self.st["steps"].get(key)
+        if not rec or rec["status"] not in (LAUNCHED, UNCERTAIN):
+            return None
+        pid, started = rec.get("pid"), rec.get("started")
+        if not pid:
+            run_dir = str(self.path(rec["run"]).resolve())
+            pid, started = procs.find(run_dir) or (None, None)
+        if not procs.alive(pid, started):
+            return None
+        procs.kill_group(pid)
+        rec["status"] = UNCERTAIN
+        self.save()
+        module = claude if rec["provider"] == "claude" else codex
+        who = module.DISPLAY_NAME
+        return procs.CallUncertain(stopped_waiting(stop, who, rec["label"]))
 
     def first_blocked(self) -> list[Path]:
         """What Session B's own review can't read, on every send: every
