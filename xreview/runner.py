@@ -148,6 +148,15 @@ class NeedsCall(Exception):
     call."""
 
 
+class Ready:
+    """A step saved as launched and ready to send: launch starts its call
+    in a procs.Calls, and finish records how the call ended and returns
+    the answer."""
+
+    def __init__(self, rec: dict, launch, finish):
+        self.rec, self.launch, self.finish = rec, launch, finish
+
+
 class Lock:
     """One xreview command at a time on a review, so each reviewer has one
     writer. The lock file names its owner by process ID and start time; a
@@ -448,6 +457,14 @@ class Runner:
     ) -> str:
         """Send message to the review's Codex thread once, starting the
         thread if there's none, and return Codex's reply."""
+        found = self.codex_prepare(key, message, sent, received)
+        return found if isinstance(found, str) else self.send(found)
+
+    def codex_prepare(
+        self, key: str, message: str, sent: str, received: str
+    ) -> str | Ready:
+        """Codex's reply if the step has one, from this run or an earlier
+        one; otherwise the step, saved as launched and ready to send."""
         rec = self.st["steps"].get(key)
         if rec and rec["status"] == DONE:
             return self.path(rec["out"]).read_text(encoding="utf-8")
@@ -482,22 +499,31 @@ class Runner:
             message,
             f"{transcript.now()} · run {run_dir.name[:2]}",
         )
-        crash(f"{key}:before")
         where = run_dir.resolve()
-        try:
-            if expected is None:
-                session, reply = codex.start(
-                    message, Path.cwd(), where, self.recorder(rec)
+
+        def launch(calls: procs.Calls) -> procs.Call:
+            crash(f"{key}:before")
+            try:
+                return codex.launch(
+                    calls,
+                    message,
+                    Path.cwd(),
+                    where,
+                    expected,
+                    self.recorder(rec),
                 )
-            else:
-                session = expected
-                reply = codex.resume(
-                    expected, message, Path.cwd(), where, self.recorder(rec)
-                )
-        except (codex.CallFailed, codex.CallUncertain) as exc:
-            self.fail(rec, run_dir, exc, codex.DISPLAY_NAME)
-        crash(f"{key}:after")
-        return self.codex_accept(rec, session, reply)
+            except codex.CallFailed as exc:
+                self.fail(rec, run_dir, exc, codex.DISPLAY_NAME)
+
+        def finish(call: procs.Call) -> str:
+            try:
+                session, reply = codex.finish(call, where, expected)
+            except (codex.CallFailed, codex.CallUncertain) as exc:
+                self.fail(rec, run_dir, exc, codex.DISPLAY_NAME)
+            crash(f"{key}:after")
+            return self.codex_accept(rec, session, reply)
+
+        return Ready(rec, launch, finish)
 
     def codex_accept(self, rec: dict, session: str, reply: str) -> str:
         run_dir = self.path(rec["run"])
@@ -531,6 +557,24 @@ class Runner:
         """One Session B turn, once. The answer is saved to out (relative
         to the review folder) and, with a heading, recorded in the
         transcript. tag names the run folder; label names the step."""
+        found = self.claude_prepare(
+            key, tag, label, prompt, out, heading, blocked
+        )
+        return found if isinstance(found, str) else self.send(found)
+
+    def claude_prepare(
+        self,
+        key: str,
+        tag: str,
+        label: str,
+        prompt: str,
+        out: str,
+        heading: str | None = None,
+        blocked: list[Path] | None = None,
+    ) -> str | Ready:
+        """Session B's answer if the step has one, from this run or an
+        earlier one; otherwise the step, saved as launched and ready to
+        send."""
         rec = self.st["steps"].get(key)
         if rec and rec["status"] == DONE:
             return self.path(rec["out"]).read_text(encoding="utf-8")
@@ -564,29 +608,41 @@ class Runner:
             session=session,
             first=first,
         )
-        crash(f"{key}:before")
-        try:
-            runs = self.session_b()
-            text = claude.turn(
-                self.resent(prompt) if resend else prompt,
-                Path.cwd(),
-                run_dir.resolve(),
-                session,
-                first,
-                blocked,
-                self.recorder(rec),
-                review=self.review.resolve(),
-                shared=self.shared_paths(),
-                # With no model given, the one reported at setup keeps the
-                # whole review on one model.
-                model=runs["model"] or runs["reported"],
-                effort=runs["effort"],
-                choices=runs["choices"],
-            )
-        except (claude.CallFailed, claude.CallUncertain) as exc:
-            self.fail(rec, run_dir, exc, claude.DISPLAY_NAME)
-        crash(f"{key}:after")
-        return self.claude_accept(rec, text)
+        where = run_dir.resolve()
+
+        def launch(calls: procs.Calls) -> procs.Call:
+            crash(f"{key}:before")
+            try:
+                runs = self.session_b()
+                return claude.launch(
+                    calls,
+                    self.resent(prompt) if resend else prompt,
+                    Path.cwd(),
+                    where,
+                    session,
+                    first,
+                    blocked,
+                    self.recorder(rec),
+                    review=self.review.resolve(),
+                    shared=self.shared_paths(),
+                    # With no model given, the one reported at setup keeps
+                    # the whole review on one model.
+                    model=runs["model"] or runs["reported"],
+                    effort=runs["effort"],
+                    choices=runs["choices"],
+                )
+            except (claude.CallFailed, claude.CallUncertain) as exc:
+                self.fail(rec, run_dir, exc, claude.DISPLAY_NAME)
+
+        def finish(call: procs.Call) -> str:
+            try:
+                text = claude.finish(call, where, session)
+            except (claude.CallFailed, claude.CallUncertain) as exc:
+                self.fail(rec, run_dir, exc, claude.DISPLAY_NAME)
+            crash(f"{key}:after")
+            return self.claude_accept(rec, text)
+
+        return Ready(rec, launch, finish)
 
     def claude_accept(self, rec: dict, text: str) -> str:
         run_dir = self.path(rec["run"])
@@ -608,6 +664,10 @@ class Runner:
         return text
 
     # --- shared by both ------------------------------------------------------
+
+    def send(self, ready: Ready) -> str:
+        """Send a step by itself and return its answer."""
+        return ready.finish(procs.alone(ready.launch))
 
     def check_tree(self, rec: dict, run_dir: Path, who: str) -> None:
         """The tree check after a call: an answer given while HEAD moved or
