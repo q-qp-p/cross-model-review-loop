@@ -105,19 +105,21 @@ def test_waiting_past_the_deadline_kills_the_process(sleeper, monkeypatch):
     assert sleeper.wait(timeout=5) == -signal.SIGKILL
 
 
-def test_run_reports_the_process_as_it_starts(tmp_path):
+def test_a_call_alone_is_reported_as_it_starts(tmp_path):
     seen = []
-    code = procs.run(
-        [sys.executable, "-c", "import sys; print(sys.stdin.read())"],
-        "the prompt\n",
-        tmp_path,
-        tmp_path,
-        timeout=10,
-        progress_every=10,
-        progress=lambda _: None,
-        on_start=lambda pid, started: seen.append((pid, started)),
+    call = procs.alone(
+        lambda calls: calls.start(
+            [sys.executable, "-c", "import sys; print(sys.stdin.read())"],
+            "the prompt\n",
+            tmp_path,
+            tmp_path,
+            timeout=10,
+            progress_every=10,
+            progress=lambda _: None,
+            on_start=lambda pid, started: seen.append((pid, started)),
+        )
     )
-    assert code == 0
+    assert call.code == 0 and not call.timed_out and not call.stopped
     ((pid, started),) = seen
     assert pid != os.getpid() and started
     assert (tmp_path / "prompt.md").read_text() == "the prompt\n"

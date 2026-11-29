@@ -185,38 +185,18 @@ class Calls:
                 call.ended, call.stopped = True, self.signal or "error"
 
 
-def run(
-    argv: list[str],
-    prompt: str,
-    cwd: Path,
-    run_dir: Path,
-    *,
-    timeout: float,
-    progress_every: float,
-    progress: Callable[[float], None],
-    env: dict[str, str] | None = None,
-    on_start: Callable[[int, str | None], None] | None = None,
-) -> int:
-    """Run argv on its own and return its exit code, as Calls.start
-    describes. On a timeout or a stop signal, the whole process group is
-    killed before TimedOut or Stopped is raised, so no reviewer keeps
-    running after the runner gives up on it."""
-    with Calls() as calls:
-        call = calls.start(
-            argv,
-            prompt,
-            cwd,
-            run_dir,
-            timeout=timeout,
-            progress_every=progress_every,
-            progress=progress,
-            env=env,
-            on_start=on_start,
-        )
-        calls.wait()
-    if call.timed_out:
-        raise TimedOut()
-    return call.code
+def alone(start: Callable[[Calls], Call]) -> Call:
+    """The call start makes, waited on by itself. On a timeout or a stop
+    signal, its whole process group is killed, so no reviewer keeps running
+    after the runner gives up on it; the call says which."""
+    calls = Calls()
+    try:
+        with calls:
+            call = start(calls)
+            calls.wait()
+    except Stopped:
+        pass
+    return call
 
 
 def wait_for_other(

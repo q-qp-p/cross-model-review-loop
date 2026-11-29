@@ -47,8 +47,10 @@ def start(
 
     on_start gets Codex's process ID and start time as soon as it starts.
     """
-    run(command(run_dir), prompt, repo, run_dir, on_start)
-    return parse(run_dir)
+    call = procs.alone(
+        lambda calls: launch(calls, prompt, repo, run_dir, None, on_start)
+    )
+    return finish(call, run_dir)
 
 
 def resume(
@@ -63,8 +65,12 @@ def resume(
     Codex works in the folder it's resumed from, so repo must be the repo
     root, as it was for start.
     """
-    run(command(run_dir, session_id), prompt, repo, run_dir, on_start)
-    return parse(run_dir, session_id)[1]
+    call = procs.alone(
+        lambda calls: launch(
+            calls, prompt, repo, run_dir, session_id, on_start
+        )
+    )
+    return finish(call, run_dir, session_id)[1]
 
 
 def command(run_dir: Path, session_id: str | None = None) -> list[str]:
@@ -84,19 +90,22 @@ def command(run_dir: Path, session_id: str | None = None) -> list[str]:
     return ["codex", *args]
 
 
-def run(
-    argv: list[str], prompt: str, repo: Path, run_dir: Path, on_start: OnStart
-) -> None:
-    """Run Codex in its own process group, prompt on stdin, output to files.
-
-    On a timeout or a stop signal, the whole group is killed (procs.run).
-    A nonzero exit counts as failed only when Codex never started the turn.
-    """
+def launch(
+    calls: procs.Calls,
+    prompt: str,
+    repo: Path,
+    run_dir: Path,
+    session_id: str | None = None,
+    on_start: OnStart = None,
+) -> procs.Call:
+    """Start a Codex call in calls: a new read-only session, or session_id
+    resumed. Codex runs in its own process group, prompt on stdin, output
+    to files. finish() reads the call once it has ended."""
     if shutil.which("codex") is None:
         raise CallFailed("Codex CLI not found on PATH.")
     try:
-        code = procs.run(
-            argv,
+        return calls.start(
+            command(run_dir, session_id),
             prompt,
             repo,
             run_dir,
@@ -107,16 +116,24 @@ def run(
         )
     except OSError as exc:
         raise CallFailed(f"Codex couldn't be started: {exc}") from exc
-    except procs.Stopped as exc:
+
+
+def finish(
+    call: procs.Call, run_dir: Path, session_id: str | None = None
+) -> tuple[str, str]:
+    """(session_id, reply) of a call that has ended. A nonzero exit counts
+    as failed only when Codex never started the turn."""
+    if call.stopped:
         raise CallUncertain(
-            f"The runner was stopped ({exc}) and Codex was killed. It may "
-            "have finished its turn first."
-        ) from exc
-    except procs.TimedOut as exc:
+            f"The runner was stopped ({call.stopped}) and Codex was killed. "
+            "It may have finished its turn first."
+        )
+    if call.timed_out:
         raise CallUncertain(
             f"Codex timed out after {TIMEOUT_SECONDS // 60} minutes and was "
             "killed. It may have finished its turn first."
-        ) from exc
+        )
+    code = call.code
     if code != 0:
         stderr = (run_dir / "stderr.txt").read_text(errors="replace")
         tail = "\n".join(stderr.splitlines()[-20:])
@@ -133,6 +150,7 @@ def run(
         raise CallUncertain(
             f"{message}\nCodex had started the turn, so it may have run."
         )
+    return parse(run_dir, session_id)
 
 
 def turn_started(run_dir: Path) -> bool:

@@ -187,3 +187,33 @@ def test_codex_that_cant_be_started_is_failed(repo, call):
     (broken / "codex").chmod(0o755)
     with pytest.raises(codex.CallFailed, match="couldn't be started"):
         call(PATH=f"{broken}:{repo.tools}")
+
+
+# --- the start and finish halves ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "case, error, message",
+    [
+        ("ok", None, None),
+        ("exit", codex.CallFailed, "exited with code 7"),
+        ("exit_after_start", codex.CallUncertain, "started the turn"),
+        ("timeout", codex.CallUncertain, "timed out after"),
+    ],
+)
+def test_the_finish_half_reads_how_the_call_ended(
+    repo, run_dir, monkeypatch, case, error, message
+):
+    from xreview import procs
+
+    monkeypatch.setattr(codex, "TIMEOUT_SECONDS", 1)
+    monkeypatch.setenv("PATH", repo.env["PATH"])
+    monkeypatch.setenv("FAKE_CODEX_CASE", case)
+    with procs.Calls() as calls:
+        started = codex.launch(calls, "Review this.\n", repo.path, run_dir)
+        calls.wait()
+    if error is None:
+        assert codex.finish(started, run_dir) == (SESSION, RESPONSE)
+        return
+    with pytest.raises(error, match=message):
+        codex.finish(started, run_dir)

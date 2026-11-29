@@ -519,29 +519,78 @@ def turn(
     shared are paths the handoff or the developer named, which stay
     readable. model and effort are the review's, if set; choices are the
     developer's model choices copied for the review."""
+    call = procs.alone(
+        lambda calls: launch(
+            calls,
+            prompt,
+            repo,
+            run_dir,
+            session,
+            first,
+            extra_blocked,
+            on_start,
+            review,
+            shared,
+            model,
+            effort,
+            choices,
+        )
+    )
+    return finish(call, run_dir, session)
+
+
+def launch(
+    calls: procs.Calls,
+    prompt: str,
+    repo: Path,
+    run_dir: Path,
+    session: str,
+    first: bool,
+    extra_blocked: list[Path] | None = None,
+    on_start: OnStart = None,
+    review: Path | None = None,
+    shared: list[Path] | tuple = (),
+    model: str | None = None,
+    effort: str | None = None,
+    choices: dict | None = None,
+) -> procs.Call:
+    """Start one turn in calls, as turn() describes, with its settings file
+    written first. finish() reads the turn once it has ended."""
     claude = binary()
     extra = list(extra_blocked or [])
     settings_file = run_dir / "settings.json"
     write_settings(
         settings_file, settings(repo, session, extra, review, shared, choices)
     )
-    execute(
+    return begin(
+        calls,
         command(claude, settings_file, session, first, model, effort),
         prompt,
         repo,
         run_dir,
         on_start,
     )
+
+
+def finish(call: procs.Call, run_dir: Path, session: str) -> str:
+    """The final message of a turn that has ended, also saved as
+    run_dir/response.md."""
+    ended(call)
     text = parse(run_dir, session)
     (run_dir / "response.md").write_text(text, encoding="utf-8")
     return text
 
 
-def execute(
-    argv: list[str], prompt: str, repo: Path, run_dir: Path, on_start: OnStart
-) -> None:
+def begin(
+    calls: procs.Calls,
+    argv: list[str],
+    prompt: str,
+    repo: Path,
+    run_dir: Path,
+    on_start: OnStart,
+) -> procs.Call:
     try:
-        procs.run(
+        return calls.start(
             argv,
             prompt,
             repo,
@@ -554,16 +603,31 @@ def execute(
         )
     except OSError as exc:
         raise CallFailed(f"Claude Code couldn't be started: {exc}") from exc
-    except procs.Stopped as exc:
+
+
+def ended(call: procs.Call) -> None:
+    """Raise CallUncertain for a call killed by a stop signal or its time
+    limit."""
+    if call.stopped:
         raise CallUncertain(
-            f"The runner was stopped ({exc}) and Claude was killed. It may "
-            "have finished its turn first."
-        ) from exc
-    except procs.TimedOut as exc:
+            f"The runner was stopped ({call.stopped}) and Claude was killed. "
+            "It may have finished its turn first."
+        )
+    if call.timed_out:
         raise CallUncertain(
             f"Claude timed out after {TIMEOUT_SECONDS // 60} minutes and "
             "was killed. It may have finished its turn first."
-        ) from exc
+        )
+
+
+def execute(
+    argv: list[str], prompt: str, repo: Path, run_dir: Path, on_start: OnStart
+) -> None:
+    ended(
+        procs.alone(
+            lambda calls: begin(calls, argv, prompt, repo, run_dir, on_start)
+        )
+    )
 
 
 def preflight(
