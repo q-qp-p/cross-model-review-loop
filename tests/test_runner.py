@@ -1977,6 +1977,22 @@ def test_a_tree_problem_before_the_resend_starts_neither_call(repo, review):
     assert result.returncode == 0, result.stderr
 
 
+def test_a_spec_reviews_rejection_says_to_restore_only_the_listed_files(
+    spec_review,
+):
+    result = spec_review.run(
+        FAKE_CODEX_CASES=json.dumps({"codex-review": "edit_tracked"})
+    )
+    assert result.returncode == 3, result.stderr
+    text = spec_review.transcript()
+    line = (
+        "Restore only the tracked files listed above before any retry, not "
+        "the spec."
+    )
+    assert line in text and line in result.stderr
+    assert "Restore the tree before any retry." not in text
+
+
 def test_a_spec_changed_during_both_calls_rejects_both(spec_review):
     spec = Path(
         json.loads((spec_review.path / "state.json").read_text())["spec"]

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -344,13 +345,43 @@ def test_a_base_and_a_spec_together_are_a_usage_error(repo):
         assert "give either a base commit or --spec <path>." in result.stderr
 
 
+def stash_as_told(repo, stderr: str, folder: str = "") -> None:
+    """Run the stash command a message gives, as the developer would, from
+    folder in the repo."""
+    command = re.search(r"`(git stash push[^`]*)`", stderr).group(1)
+    subprocess.run(
+        shlex.split(command),
+        cwd=repo.path / folder,
+        env=repo.env,
+        check=True,
+        capture_output=True,
+    )
+
+
 def test_a_tracked_spec_doesnt_hide_other_uncommitted_files(repo):
     spec = place_spec(repo, "tracked, spaces")
     (repo.path / "a.txt").write_text("edited\n")
     result = repo.xreview("prepare", "--spec", str(spec))
     assert result.returncode == 1
-    assert "uncommitted changes to tracked files" in result.stderr
-    assert "a.txt" in result.stderr and "retry" not in result.stderr
+    assert result.stderr == (
+        "xreview: uncommitted changes to tracked files; commit them, or stash "
+        "only these files, first:\n M a.txt\nTo stash only them: "
+        "`git stash push -- :/ ':(top,exclude,literal)my notes/retry [draft]"
+        ".md'`\n"
+    )
+    stash_as_told(repo, result.stderr)
+    assert spec.read_text().endswith("Edited, not committed.\n")
+    review = prepare_spec(repo, spec)
+    assert (review / "spec-reviewed.md").read_text() == spec.read_text()
+
+
+def test_a_code_review_keeps_the_plain_stash_advice(repo):
+    (repo.path / "a.txt").write_text("edited\n")
+    result = repo.xreview("prepare", repo.base)
+    assert result.stderr == (
+        "xreview: uncommitted changes to tracked files; commit or stash them "
+        "first:\n M a.txt\n"
+    )
 
 
 @pytest.mark.parametrize(
@@ -580,6 +611,40 @@ def test_a_tracked_specs_own_edits_pass_even_once_staged(repo):
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize(
+    "change, folder",
+    [
+        ("edit", ""),
+        ("rename", ""),
+        ("delete", ""),
+        ("edit", "docs"),
+    ],
+)
+def test_a_spec_reviews_stash_advice_leaves_a_tracked_spec_alone(
+    repo, change, folder
+):
+    spec = place_spec(repo, "tracked, edited")
+    review = prepare_spec(repo, spec)
+    repo.write_spec_prompt(review, f"`{spec.resolve()}`")
+    assert check(repo, review).returncode == 0
+    if change == "edit":
+        (repo.path / "a.txt").write_text("edited\n")
+    elif change == "rename":
+        repo.git("mv", "b.txt", "c.txt")
+    else:
+        repo.git("rm", "-q", "b.txt")
+    result = check(repo, review)
+    assert result.returncode == 1
+    command = "git stash push -- :/ ':(top,exclude,literal)docs/retry.md'"
+    assert f"Stash only these files to keep this review: `{command}`." in (
+        result.stderr
+    )
+    stash_as_told(repo, result.stderr, folder)
+    assert spec.read_text().endswith("Edited, not committed.\n")
+    result = check(repo, review)
+    assert result.returncode == 0, result.stderr
+
+
 def test_head_or_another_tracked_file_changing_fails_a_spec_review(
     repo, spec_review
 ):
@@ -587,8 +652,12 @@ def test_head_or_another_tracked_file_changing_fails_a_spec_review(
     (repo.path / "a.txt").write_text("edited\n")
     result = check(repo, review)
     assert result.returncode == 1
-    assert "a.txt" in result.stderr
-    assert "stash them to keep this review" in result.stderr
+    assert result.stderr == (
+        "xreview: uncommitted changes to tracked files:\n M a.txt\nStash "
+        "only these files to keep this review: `git stash push`. A commit "
+        "would move HEAD, and a plain `git stash` would also stash the spec's "
+        "own edits.\n"
+    )
     repo.git("checkout", "--", "a.txt")
     later = repo.commit("c.txt", "new\n", "Later commit")
     result = check(repo, review)
