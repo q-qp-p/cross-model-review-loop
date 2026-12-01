@@ -137,9 +137,12 @@ def finish(
     if code != 0:
         stderr = (run_dir / "stderr.txt").read_text(errors="replace")
         tail = "\n".join(stderr.splitlines()[-20:])
-        message = (
-            f"Codex exited with code {code}. Last lines of stderr:\n{tail}"
-        )
+        message = f"Codex exited with code {code}. Last lines of stderr:"
+        message += f"\n{tail}" if tail.strip() else " (none)"
+        # Codex may report the reason only in its event log.
+        error = last_error(read_events(run_dir))
+        if error:
+            message += f"\nCodex's last reported error: {error}"
         if "already has an active writer" in stderr:
             raise CallFailed(
                 "Codex refused the call: another Codex process is still "
@@ -156,9 +159,7 @@ def finish(
     return parse(run_dir, session_id)
 
 
-def failed_turn(run_dir: Path) -> str | None:
-    """The message for a turn Codex reported as failed and never
-    completed, or None. Codex says so itself, so the turn didn't run."""
+def read_events(run_dir: Path) -> list[dict]:
     events = []
     for line in (
         (run_dir / "events.jsonl").read_text(errors="replace").splitlines()
@@ -169,6 +170,13 @@ def failed_turn(run_dir: Path) -> str | None:
             continue
         if isinstance(event, dict):
             events.append(event)
+    return events
+
+
+def failed_turn(run_dir: Path) -> str | None:
+    """The message for a turn Codex reported as failed and never
+    completed, or None. Codex says so itself, so the turn didn't run."""
+    events = read_events(run_dir)
     if any(e.get("type") == "turn.completed" for e in events):
         return None
     for event in events:
@@ -180,7 +188,40 @@ def failed_turn(run_dir: Path) -> str | None:
 def reported_failure(event: dict) -> str:
     error = event.get("error")
     detail = error.get("message") if isinstance(error, dict) else None
+    if detail:
+        detail = plain(detail).rstrip(".")
     return f"Codex reported a failed turn: {detail}."
+
+
+def last_error(events: list[dict]) -> str | None:
+    """Codex's last reported error, in plain words: a failed turn's, else
+    the last top-level error event's. Error items, such as config warnings,
+    don't count."""
+    found = None
+    for event in events:
+        if event.get("type") == "error" and event.get("message"):
+            found = event["message"]
+    for event in events:
+        error = event.get("error")
+        if event.get("type") == "turn.failed" and isinstance(error, dict):
+            found = error.get("message") or found
+    return plain(found) if found else None
+
+
+def plain(message: str) -> str:
+    """An API error Codex passes on as JSON, cut down to its message; any
+    other text as it is."""
+    try:
+        data = json.loads(message)
+    except ValueError:
+        return message.strip()
+    if isinstance(data, dict):
+        inner = data.get("error")
+        if isinstance(inner, dict) and inner.get("message"):
+            return str(inner["message"]).strip()
+        if data.get("message"):
+            return str(data["message"]).strip()
+    return message.strip()
 
 
 def turn_started(run_dir: Path) -> bool:

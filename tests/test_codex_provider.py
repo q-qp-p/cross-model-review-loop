@@ -235,3 +235,56 @@ def test_a_turn_that_also_completed_isnt_taken_as_failed(run_dir):
         "".join(json.dumps(e) + "\n" for e in events)
     )
     assert codex.failed_turn(run_dir) is None
+
+
+REFUSED = (
+    "The 'gpt-6.2-sol' model is not supported when using Codex with a "
+    "ChatGPT account."
+)
+
+
+def test_a_failed_turn_gives_the_apis_own_words(call):
+    with pytest.raises(codex.CallFailed) as caught:
+        call("turn_failed_exit")
+    assert str(caught.value) == f"Codex reported a failed turn: {REFUSED}"
+
+
+def test_a_silent_exit_shows_codexs_last_reported_error(call):
+    with pytest.raises(codex.CallFailed) as caught:
+        call("silent_error")
+    assert str(caught.value) == (
+        "Codex exited with code 1. Last lines of stderr: (none)\n"
+        "Codex's last reported error: Something went wrong."
+    )
+
+
+def test_the_last_reported_error_follows_the_stderr_tail(call):
+    with pytest.raises(codex.CallFailed) as caught:
+        call("exit_with_errors")
+    assert str(caught.value).splitlines() == [
+        "Codex exited with code 7. Last lines of stderr:",
+        "stderr line 1",
+        "stderr line 2",
+        "Codex's last reported error: Something went wrong.",
+    ]
+
+
+@pytest.mark.parametrize(
+    "given, shown",
+    [
+        ('{"type":"error","error":{"message":"No model."}}', "No model."),
+        ('{"message":"Rate limited."}', "Rate limited."),
+        ("Plain words.", "Plain words."),
+        ('["not", "an object"]', '["not", "an object"]'),
+    ],
+)
+def test_an_api_error_in_json_is_cut_down_to_its_message(given, shown):
+    assert codex.plain(given) == shown
+
+
+def test_a_config_warning_isnt_shown_as_the_error(call):
+    with pytest.raises(codex.CallFailed) as caught:
+        call("only_warning")
+    assert str(caught.value) == (
+        "Codex exited with code 1. Last lines of stderr: (none)"
+    )

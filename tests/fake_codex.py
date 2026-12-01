@@ -13,7 +13,9 @@ edit_then_exit (edits a tracked file, then fails) | commit | create_untracked
 works, one the sandbox refuses and one that fails) | turn_failed_exit (as
 codex-cli 0.160.1 when the API refuses the model: a config warning, the
 turn started, error events, turn.failed with the API's JSON, exit 1 and
-nothing on stderr).
+nothing on stderr) | silent_error (an error event, exit 1 with nothing on
+stderr) | exit_with_errors (two error events and stderr lines, exit 7) |
+only_warning (a config-warning item, exit 1 with nothing on stderr).
 
 Per call, FAKE_CODEX_CASES and FAKE_CODEX_ANSWERS are JSON objects mapping
 part of the run folder's name (from the -o path) to a case or a response,
@@ -102,6 +104,22 @@ if case == "turn_failed_exit":
     emit({"type": "error", "message": REFUSED})
     emit({"type": "turn.failed", "error": {"message": REFUSED}})
     sys.exit(1)
+if case == "only_warning":
+    emit({"type": "thread.started", "thread_id": SESSION})
+    emit(
+        {
+            "type": "item.completed",
+            "item": {"id": "item_0", "type": "error", "message": "A warning."},
+        }
+    )
+    sys.exit(1)
+if case in ("silent_error", "exit_with_errors"):
+    emit({"type": "thread.started", "thread_id": SESSION})
+    if case == "exit_with_errors":
+        emit({"type": "error", "message": "Reconnecting... 1/5"})
+        print("stderr line 1\nstderr line 2", file=sys.stderr)
+    emit({"type": "error", "message": "Something went wrong."})
+    sys.exit(1 if case == "silent_error" else 7)
 if case == "active_writer":
     thread = "01a1c369-80f1-7912-9b6d-2e554b06f31b"
     print(
