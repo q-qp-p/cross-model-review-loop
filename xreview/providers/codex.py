@@ -145,12 +145,42 @@ def finish(
                 "Codex refused the call: another Codex process is still "
                 f"working in this thread.\n{message}"
             )
+        failure = failed_turn(run_dir)
+        if failure is not None:
+            raise CallFailed(failure)
         if not turn_started(run_dir):
             raise CallFailed(message)
         raise CallUncertain(
             f"{message}\nCodex had started the turn, so it may have run."
         )
     return parse(run_dir, session_id)
+
+
+def failed_turn(run_dir: Path) -> str | None:
+    """The message for a turn Codex reported as failed and never
+    completed, or None. Codex says so itself, so the turn didn't run."""
+    events = []
+    for line in (
+        (run_dir / "events.jsonl").read_text(errors="replace").splitlines()
+    ):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    if any(e.get("type") == "turn.completed" for e in events):
+        return None
+    for event in events:
+        if event.get("type") == "turn.failed":
+            return reported_failure(event)
+    return None
+
+
+def reported_failure(event: dict) -> str:
+    error = event.get("error")
+    detail = error.get("message") if isinstance(error, dict) else None
+    return f"Codex reported a failed turn: {detail}."
 
 
 def turn_started(run_dir: Path) -> bool:
@@ -245,9 +275,7 @@ def parse(
         events.append(event)
     for event in events:
         if event.get("type") == "turn.failed":
-            error = event.get("error")
-            detail = error.get("message") if isinstance(error, dict) else None
-            raise CallFailed(f"Codex reported a failed turn: {detail}.")
+            raise CallFailed(reported_failure(event))
     started = [
         e.get("thread_id") for e in events if e.get("type") == "thread.started"
     ]

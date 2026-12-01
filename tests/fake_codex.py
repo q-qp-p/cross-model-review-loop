@@ -10,7 +10,10 @@ edit_then_exit (edits a tracked file, then fails) | commit | create_untracked
 | slow (runs one command, then takes a second to finish) | active_writer
 (refuses a second writer, as codex-cli 0.160.1 does) | exit_after_start
 (starts the turn, then exits nonzero) | commands (runs a command that
-works, one the sandbox refuses and one that fails).
+works, one the sandbox refuses and one that fails) | turn_failed_exit (as
+codex-cli 0.160.1 when the API refuses the model: a config warning, the
+turn started, error events, turn.failed with the API's JSON, exit 1 and
+nothing on stderr).
 
 Per call, FAKE_CODEX_CASES and FAKE_CODEX_ANSWERS are JSON objects mapping
 part of the run folder's name (from the -o path) to a case or a response,
@@ -69,6 +72,36 @@ def emit(event: dict) -> None:
     print(json.dumps(event), flush=True)
 
 
+REFUSED = json.dumps(
+    {
+        "type": "error",
+        "status": 400,
+        "error": {
+            "type": "invalid_request_error",
+            "message": "The 'gpt-6.2-sol' model is not supported when using "
+            "Codex with a ChatGPT account.",
+            "code": "model_not_found",
+        },
+    }
+)
+if case == "turn_failed_exit":
+    emit({"type": "thread.started", "thread_id": SESSION})
+    emit(
+        {
+            "type": "item.completed",
+            "item": {
+                "id": "item_0",
+                "type": "error",
+                "message": "Codex is ignoring 1 unrecognized configuration "
+                "setting.",
+            },
+        }
+    )
+    emit({"type": "turn.started"})
+    emit({"type": "error", "message": "Reconnecting... 1/5"})
+    emit({"type": "error", "message": REFUSED})
+    emit({"type": "turn.failed", "error": {"message": REFUSED}})
+    sys.exit(1)
 if case == "active_writer":
     thread = "01a1c369-80f1-7912-9b6d-2e554b06f31b"
     print(

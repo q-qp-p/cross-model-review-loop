@@ -169,6 +169,16 @@ def test_an_unreadable_result_is_recorded_as_uncertain_and_exits_4(review):
     assert session(review) is None
 
 
+def test_a_turn_codex_reports_as_failed_is_retried_by_a_plain_rerun(review):
+    result = review.run(**with_codex("turn_failed_exit"))
+    assert result.returncode == 3, result.stderr
+    assert "Codex call failed: Codex reported a failed turn" in result.stderr
+    assert "## Step 2 — Codex review (FAILED)" in review.transcript()
+    result = review.run()
+    assert result.returncode == 0, result.stderr
+    assert "## Step 2 — Codex review (attempt 2)\n" in review.transcript()
+
+
 def test_a_refused_second_writer_is_recorded_as_failed(review):
     result = review.run(**with_codex("active_writer", "codex-response"))
     assert result.returncode == 3, result.stderr

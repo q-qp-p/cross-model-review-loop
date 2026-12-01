@@ -217,3 +217,21 @@ def test_the_finish_half_reads_how_the_call_ended(
         return
     with pytest.raises(error, match=message):
         codex.finish(started, run_dir)
+
+
+def test_a_turn_reported_as_failed_is_failed_whatever_the_exit_code(call):
+    # codex-cli 0.160.1 exits 1 after reporting turn.failed.
+    with pytest.raises(codex.CallFailed, match="reported a failed turn"):
+        call("turn_failed_exit")
+
+
+def test_a_turn_that_also_completed_isnt_taken_as_failed(run_dir):
+    events = [
+        {"type": "turn.started"},
+        {"type": "turn.failed", "error": {"message": "x"}},
+        {"type": "turn.completed"},
+    ]
+    (run_dir / "events.jsonl").write_text(
+        "".join(json.dumps(e) + "\n" for e in events)
+    )
+    assert codex.failed_turn(run_dir) is None
