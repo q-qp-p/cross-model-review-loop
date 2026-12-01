@@ -10,7 +10,7 @@
 ├── reviewer-prompt.md      # written by Session A
 ├── claude-handoff.md       # written by Session A
 ├── inbox/                  # your words, as Session A wrote them down
-├── messages/               # Session B's replies, and a copy of your words for each step
+├── messages/               # Session B's replies, its own review first, and a copy of your words for each step
 ├── runs/NN-<step>/         # one per reviewer call: prompt.md, response.md, events.jsonl, stderr.txt
 ├── report.md               # the plan and each decision's latest options
 ├── decided-plan.md         # written when you finalize
@@ -22,6 +22,7 @@
 - `<name>` is the branch name with `/` replaced by `-`, or `review-<short sha>` on a detached HEAD. A second review of the same branch gets `-2`, then `-3`. Apart from `/`, a branch name with characters other than letters, digits, `.`, `_` and `-` is refused.
 - A spec review is named after the spec's file, without its extension, with `spec-` in front unless the name starts with "spec". Characters other than letters, digits, `.`, `_` and `-` become `-`.
 - `runs/` keeps each call's raw output for diagnosing failures. A Session B call's folder also holds the `settings.json` it ran with. The transcript holds only each reviewer's final answer to each message.
+- Codex's Step 2 review and Session B's own review run at the same time, so `runs/` holds two calls that ran at once. Session B's own review stays in its run folder until Codex's review is accepted; then it's copied to `messages/02-own-review.md` and the transcript.
 - `run.lock` exists while an `xreview` command is working on the review.
 
 ## What Session B loads
