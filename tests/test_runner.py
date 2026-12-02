@@ -2009,6 +2009,30 @@ def test_a_spec_changed_during_both_calls_rejects_both(spec_review):
     assert f"## {OWN} (FAILED)" in text
 
 
+def test_a_changed_spec_says_to_restore_the_tree_even_with_other_files(
+    spec_review,
+):
+    spec = Path(
+        json.loads((spec_review.path / "state.json").read_text())["spec"]
+    )
+    result = spec_review.run(
+        FAKE_CLAUDE_CASES=json.dumps({"own-review": "edit_spec"}),
+        FAKE_SPEC=str(spec),
+        FAKE_CODEX_CASES=json.dumps({"codex-review": "edit_tracked"}),
+        FAKE_CODEX_SLEEPS=json.dumps({"codex-review": 1}),
+    )
+    assert result.returncode == 3, result.stderr
+    text = spec_review.transcript()
+    failed = text.split("## Step 2 — Codex review (FAILED)", 1)[1]
+    failed = failed.split("\n## ", 1)[0]
+    copy_back = f"To keep this review, copy that file back to `{spec}`."
+    for shown in (result.stderr, failed):
+        assert copy_back in shown
+        assert cli.TRACKED_CHANGED in shown
+        assert "Restore the tree before any retry." in shown
+        assert "Restore only the tracked files" not in shown
+
+
 # --- a first review that ends badly, and recovering both ---------------------
 
 KEPT_CLAUDE = (

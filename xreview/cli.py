@@ -59,6 +59,7 @@ WORDS = {
     },
 }
 TRACKED_CHANGED = "Tracked files changed during the call:"
+SPEC_CHANGED = "The spec has changed since the review started"
 # Every placeholder a template can hold that only a review can fill.
 PLACEHOLDERS = {"base", "head", "spec", "branch", *WORDS["code"]}
 
@@ -420,7 +421,7 @@ def spec_changed(review: Path, state: dict) -> str | None:
     except OSError:
         pass
     return (
-        f"The spec has changed since the review started: `{spec}`. This "
+        f"{SPEC_CHANGED}: `{spec}`. This "
         f"review covers the version in `{copy}`. To keep this review, copy "
         f"that file back to `{spec}`. To review the new version instead, run "
         "/xreview:spec-review again in the session that wrote the spec."
@@ -589,7 +590,11 @@ def record_failure(
     if changed:
         restore = ["Restore the tree before any retry."]
         spec_review = review_type(transcript.read_state(review)) == "spec"
-        if spec_review and any(c.startswith(TRACKED_CHANGED) for c in changed):
+        if (
+            spec_review
+            and any(c.startswith(TRACKED_CHANGED) for c in changed)
+            and not any(c.startswith(SPEC_CHANGED) for c in changed)
+        ):
             restore = [
                 "Restore only the tracked files listed above before any "
                 "retry, not the spec."
