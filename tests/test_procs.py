@@ -303,3 +303,53 @@ def test_a_stop_during_on_exit_takes_effect_after_it(tmp_path):
             calls.wait(on_exit)
     assert finished == [quick] and quick.stopped is None
     assert slow.stopped == "SIGTERM"
+
+
+@pytest.fixture
+def delivered():
+    """SIGTERMs this process's own handler received."""
+    seen = []
+    previous = signal.signal(
+        signal.SIGTERM, lambda signum, frame: seen.append(signum)
+    )
+    yield seen
+    signal.signal(signal.SIGTERM, previous)
+
+
+def test_a_stop_after_the_last_call_ends_is_delivered_not_raised(
+    tmp_path, delivered
+):
+    def on_exit(call):
+        if call is slow:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    with procs.Calls() as calls:
+        quick = start(calls, tmp_path, "a", SLEEP.format(seconds=0, code=0))
+        slow = start(calls, tmp_path, "b", SLEEP.format(seconds=0.5, code=0))
+        calls.wait(on_exit)
+    assert (quick.code, slow.code) == (0, 0)
+    assert quick.stopped is None and slow.stopped is None
+    assert delivered == [signal.SIGTERM]
+
+
+def test_a_stop_after_a_lone_call_ends_is_delivered(
+    tmp_path, delivered, monkeypatch
+):
+    real_sleep = time.sleep
+    started = []
+
+    def sleep(seconds):
+        real_sleep(seconds)
+        if started and started[0].ended and not delivered:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    def begin(calls):
+        started.append(
+            start(calls, tmp_path, "a", SLEEP.format(seconds=0, code=0))
+        )
+        return started[0]
+
+    monkeypatch.setattr(procs.time, "sleep", sleep)
+    call = procs.alone(begin)
+    assert call.code == 0 and call.stopped is None
+    assert delivered == [signal.SIGTERM]

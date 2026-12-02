@@ -154,11 +154,12 @@ class Calls:
         ends, while the others run on. A call past its own time limit has
         its group killed and ends as timed out."""
         while True:
-            if self.signal:
-                raise Stopped(self.signal)
             running = [call for call in self.calls if not call.ended]
             if not running:
+                # A stop noted now is left to __exit__, so no answer is lost.
                 return
+            if self.signal:
+                raise Stopped(self.signal)
             now = time.monotonic()
             for call in running:
                 code = call.proc.poll()
