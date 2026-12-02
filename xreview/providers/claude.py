@@ -620,12 +620,10 @@ def ended(call: procs.Call) -> None:
         )
 
 
-def execute(
-    argv: list[str], prompt: str, repo: Path, run_dir: Path, on_start: OnStart
-) -> None:
+def execute(argv: list[str], prompt: str, repo: Path, run_dir: Path) -> None:
     ended(
         procs.alone(
-            lambda calls: begin(calls, argv, prompt, repo, run_dir, on_start)
+            lambda calls: begin(calls, argv, prompt, repo, run_dir, None)
         )
     )
 
@@ -667,7 +665,6 @@ def preflight(
         prompt,
         repo,
         run_dir,
-        None,
     )
     events = read_events(run_dir)
     if not any(e.get("type") == "system" for e in events):
