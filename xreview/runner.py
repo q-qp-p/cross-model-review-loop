@@ -1028,6 +1028,12 @@ class Runner:
             return
         if rec["status"] in (LAUNCHED, UNCERTAIN):
             self.settle(rec, lambda run_dir: None, claude.DISPLAY_NAME)
+        # 0.4.0 wrote the answer before saving the step as done, and the
+        # first turn's block doesn't cover messages/.
+        out = self.path(rec["out"])
+        for name in (out.name, out.name + ".tmp"):
+            with contextlib.suppress(FileNotFoundError):
+                os.replace(out.parent / name, self.path(rec["run"]) / name)
         transcript.append_once(
             self.review, SET_ASIDE_HEADING, SET_ASIDE, transcript.now()
         )

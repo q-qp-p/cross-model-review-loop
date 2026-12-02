@@ -2360,7 +2360,10 @@ def test_an_unfinished_first_turn_from_an_earlier_version_is_set_aside(
         (review.path / rec["run"] / "events.jsonl").write_text(
             "".join(json.dumps(e) + "\n" for e in events)
         )
-    result = review.run()
+    messages = review.path / "messages"
+    for name in ("03-rebuttal.md", "03-rebuttal.md.tmp"):
+        (messages / name).write_text(MARK)
+    result = review.run(**first_reviews_env(review))
     assert result.returncode == 0, result.stderr
     if left == "running":
         assert (
@@ -2379,6 +2382,9 @@ def test_an_unfinished_first_turn_from_an_earlier_version_is_set_aside(
     assert "OLD-ANSWER" not in text
     (own,) = own_calls(review)
     assert own["new"] and own["session"] != OLD_SESSION
+    assert own["leaks"]["readable"] == []
+    for name in ("03-rebuttal.md", "03-rebuttal.md.tmp"):
+        assert (review.path / rec["run"] / name).read_text() == MARK
     assert own["prompt"] == first_turn(review)
     rebuttal = claude_call(review, "claude-rebuttal")
     assert rebuttal["session"] == own["session"] and not rebuttal["new"]
