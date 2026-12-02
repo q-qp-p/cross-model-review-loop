@@ -154,14 +154,21 @@ def branch() -> str | None:
 
 
 def tracked(spec: Path) -> str | None:
-    """The spec's path in this repo if the index has it (a staged spec
-    counts), or None. Run from the repo root."""
+    """The spec's path in this repo if the index or HEAD has it (a staged
+    spec counts), or None. Run from the repo root."""
     root = Path.cwd().resolve()
     if not spec.is_relative_to(root):
         return None
     path = str(spec.relative_to(root))
     listed = git_out("ls-files", "-z", "--", f":(literal){path}")
-    return path if path in listed.split("\0") else None
+    if path in listed.split("\0"):
+        return path
+    # git(), not git_out(): a repo without a HEAD has nothing there.
+    head = git(
+        "ls-tree", "-z", "--name-only", "HEAD", "--", f":(literal){path}"
+    )
+    found = head.returncode == 0 and path in head.stdout.split("\0")
+    return path if found else None
 
 
 def uncommitted(spec: Path | None = None) -> str:
