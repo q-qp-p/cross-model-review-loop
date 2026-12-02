@@ -479,21 +479,15 @@ class Runner:
     ) -> str:
         """Send message to the review's Codex thread once, starting the
         thread if there's none, and return Codex's reply."""
-        found = self.codex_prepare(key, message, sent, received)
-        return found if isinstance(found, str) else self.send(found)
-
-    def codex_prepare(
-        self, key: str, message: str, sent: str, received: str
-    ) -> str | Ready:
-        """Codex's reply if the step has one, from this run or an earlier
-        one; otherwise the step, saved as launched and ready to send."""
         found, resend = self.codex_settle(key)
         if found is not None:
             return found
         if self.offline:
             raise NeedsCall(received)
         self.tree_check()
-        return self.codex_ready(key, message, sent, received, resend)
+        return self.send(
+            self.codex_ready(key, message, sent, received, resend)
+        )
 
     def codex_settle(self, key: str) -> tuple[str | None, bool]:
         """(Codex's reply, False) if the step has one, from this run or an
@@ -592,32 +586,16 @@ class Runner:
         """One Session B turn, once. The answer is saved to out (relative
         to the review folder) and, with a heading, recorded in the
         transcript. tag names the run folder; label names the step."""
-        found = self.claude_prepare(
-            key, tag, label, prompt, out, heading, blocked
-        )
-        return found if isinstance(found, str) else self.send(found)
-
-    def claude_prepare(
-        self,
-        key: str,
-        tag: str,
-        label: str,
-        prompt: str,
-        out: str,
-        heading: str | None = None,
-        blocked: list[Path] | None = None,
-    ) -> str | Ready:
-        """Session B's answer if the step has one, from this run or an
-        earlier one; otherwise the step, saved as launched and ready to
-        send."""
         found, resend = self.claude_settle(key)
         if found is not None:
             return found
         if self.offline:
             raise NeedsCall(label)
         self.tree_check()
-        return self.claude_ready(
-            key, tag, label, prompt, out, heading, blocked, resend
+        return self.send(
+            self.claude_ready(
+                key, tag, label, prompt, out, heading, blocked, resend
+            )
         )
 
     def claude_settle(self, key: str) -> tuple[str | None, bool]:
