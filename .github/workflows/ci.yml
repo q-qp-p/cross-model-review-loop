@@ -61,12 +61,20 @@ jobs:
         run: task validate
 
   # The runner manages Codex's process group and signals, which differ
-  # between macOS and Linux, so the tests run on both.
+  # between macOS and Linux, so the tests run on both. Each Python runs in
+  # its own job, with the full time limit.
   test:
+    name: test (${{ matrix.os }}, Python ${{ matrix.python }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+        python: ["3.12", "3.10"]
+        include:
+          - python: "3.12"
+            task: test
+          - python: "3.10"
+            task: test-min
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -86,8 +94,5 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
-      - name: Run tests on Python 3.12
-        run: task test
-
-      - name: Run tests on Python 3.10
-        run: task test-min
+      - name: Run tests on Python ${{ matrix.python }}
+        run: task ${{ matrix.task }}
