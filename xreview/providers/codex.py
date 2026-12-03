@@ -47,8 +47,10 @@ def start(
 
     on_start gets Codex's process ID and start time as soon as it starts.
     """
-    run(command(run_dir), prompt, repo, run_dir, on_start)
-    return parse(run_dir)
+    call = procs.alone(
+        lambda calls: launch(calls, prompt, repo, run_dir, None, on_start)
+    )
+    return finish(call, run_dir)
 
 
 def resume(
@@ -63,8 +65,12 @@ def resume(
     Codex works in the folder it's resumed from, so repo must be the repo
     root, as it was for start.
     """
-    run(command(run_dir, session_id), prompt, repo, run_dir, on_start)
-    return parse(run_dir, session_id)[1]
+    call = procs.alone(
+        lambda calls: launch(
+            calls, prompt, repo, run_dir, session_id, on_start
+        )
+    )
+    return finish(call, run_dir, session_id)[1]
 
 
 def command(run_dir: Path, session_id: str | None = None) -> list[str]:
@@ -84,19 +90,22 @@ def command(run_dir: Path, session_id: str | None = None) -> list[str]:
     return ["codex", *args]
 
 
-def run(
-    argv: list[str], prompt: str, repo: Path, run_dir: Path, on_start: OnStart
-) -> None:
-    """Run Codex in its own process group, prompt on stdin, output to files.
-
-    On a timeout or a stop signal, the whole group is killed (procs.run).
-    A nonzero exit counts as failed only when Codex never started the turn.
-    """
+def launch(
+    calls: procs.Calls,
+    prompt: str,
+    repo: Path,
+    run_dir: Path,
+    session_id: str | None = None,
+    on_start: OnStart = None,
+) -> procs.Call:
+    """Start a Codex call in calls: a new read-only session, or session_id
+    resumed. Codex runs in its own process group, prompt on stdin, output
+    to files. finish() reads the call once it has ended."""
     if shutil.which("codex") is None:
         raise CallFailed("Codex CLI not found on PATH.")
     try:
-        code = procs.run(
-            argv,
+        return calls.start(
+            command(run_dir, session_id),
             prompt,
             repo,
             run_dir,
@@ -107,32 +116,112 @@ def run(
         )
     except OSError as exc:
         raise CallFailed(f"Codex couldn't be started: {exc}") from exc
-    except procs.Stopped as exc:
+
+
+def finish(
+    call: procs.Call, run_dir: Path, session_id: str | None = None
+) -> tuple[str, str]:
+    """(session_id, reply) of a call that has ended. A nonzero exit counts
+    as failed only when Codex never started the turn."""
+    if call.stopped:
         raise CallUncertain(
-            f"The runner was stopped ({exc}) and Codex was killed. It may "
-            "have finished its turn first."
-        ) from exc
-    except procs.TimedOut as exc:
+            f"The runner was stopped ({call.stopped}) and Codex was killed. "
+            "It may have finished its turn first."
+        )
+    if call.timed_out:
         raise CallUncertain(
             f"Codex timed out after {TIMEOUT_SECONDS // 60} minutes and was "
             "killed. It may have finished its turn first."
-        ) from exc
+        )
+    code = call.code
     if code != 0:
         stderr = (run_dir / "stderr.txt").read_text(errors="replace")
         tail = "\n".join(stderr.splitlines()[-20:])
-        message = (
-            f"Codex exited with code {code}. Last lines of stderr:\n{tail}"
-        )
+        message = f"Codex exited with code {code}. Last lines of stderr:"
+        message += f"\n{tail}" if tail.strip() else " (none)"
+        # Codex may report the reason only in its event log.
+        error = last_error(read_events(run_dir))
+        if error:
+            message += f"\nCodex's last reported error: {error}"
         if "already has an active writer" in stderr:
             raise CallFailed(
                 "Codex refused the call: another Codex process is still "
                 f"working in this thread.\n{message}"
             )
+        failure = failed_turn(run_dir)
+        if failure is not None:
+            raise CallFailed(failure)
         if not turn_started(run_dir):
             raise CallFailed(message)
         raise CallUncertain(
             f"{message}\nCodex had started the turn, so it may have run."
         )
+    return parse(run_dir, session_id)
+
+
+def read_events(run_dir: Path) -> list[dict]:
+    events = []
+    for line in (
+        (run_dir / "events.jsonl").read_text(errors="replace").splitlines()
+    ):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def failed_turn(run_dir: Path) -> str | None:
+    """The message for a turn Codex reported as failed and never
+    completed, or None. Codex says so itself, so the turn didn't run."""
+    events = read_events(run_dir)
+    if any(e.get("type") == "turn.completed" for e in events):
+        return None
+    for event in events:
+        if event.get("type") == "turn.failed":
+            return reported_failure(event)
+    return None
+
+
+def reported_failure(event: dict) -> str:
+    error = event.get("error")
+    detail = error.get("message") if isinstance(error, dict) else None
+    if detail:
+        detail = plain(detail).rstrip(".")
+    return f"Codex reported a failed turn: {detail}."
+
+
+def last_error(events: list[dict]) -> str | None:
+    """Codex's last reported error, in plain words: a failed turn's, else
+    the last top-level error event's. Error items, such as config warnings,
+    don't count."""
+    found = None
+    for event in events:
+        if event.get("type") == "error" and event.get("message"):
+            found = event["message"]
+    for event in events:
+        error = event.get("error")
+        if event.get("type") == "turn.failed" and isinstance(error, dict):
+            found = error.get("message") or found
+    return plain(found) if found else None
+
+
+def plain(message: str) -> str:
+    """An API error Codex passes on as JSON, cut down to its message; any
+    other text as it is."""
+    try:
+        data = json.loads(message)
+    except ValueError:
+        return message.strip()
+    if isinstance(data, dict):
+        inner = data.get("error")
+        if isinstance(inner, dict) and inner.get("message"):
+            return str(inner["message"]).strip()
+        if data.get("message"):
+            return str(data["message"]).strip()
+    return message.strip()
 
 
 def turn_started(run_dir: Path) -> bool:
@@ -227,9 +316,7 @@ def parse(
         events.append(event)
     for event in events:
         if event.get("type") == "turn.failed":
-            error = event.get("error")
-            detail = error.get("message") if isinstance(error, dict) else None
-            raise CallFailed(f"Codex reported a failed turn: {detail}.")
+            raise CallFailed(reported_failure(event))
     started = [
         e.get("thread_id") for e in events if e.get("type") == "thread.started"
     ]

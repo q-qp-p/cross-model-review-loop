@@ -10,8 +10,8 @@ Every message sent to either reviewer, and every answer `xreview` accepts, is ke
 
 In the session that wrote the code, **Session A**, commit your work and run `/xreview:code-review <base>`. Session A writes the prompt for Codex and a handoff for Claude, then starts the review in the background. From there, `xreview` runs each step in order:
 
-1. Codex reviews the code.
-2. **Session B**, a separate Claude session that `xreview` starts and drives, reads the handoff and rebuts Codex's review.
+1. Codex reviews the code. At the same time, **Session B**, a separate Claude session that `xreview` starts and drives, reads the handoff and looks for problems on its own. Neither sees the other's review until both are done.
+2. Session B rebuts Codex's review.
 3. The same Codex session responds.
 4. Session B writes a plan.
 5. For the plan's open decisions, Codex and Session B rank solutions without seeing each other's ranking, and Session B merges the two.
@@ -143,9 +143,9 @@ With a phone connected, Session A sends each report, long answer or Decided Plan
 
 ## While a review runs
 
-- **Progress.** Every 30 seconds the runner prints a line such as `xreview: Codex still working — 2m 30s, 4 commands run`. Ask Session A where things stand at any time.
+- **Progress.** Every 30 seconds the runner prints a line for each reviewer at work, such as `xreview: Codex still working — 2m 30s, 4 commands run`. Ask Session A where things stand at any time: while Codex and Session B review side by side, the status shows each one's time, tool count and last actions.
 - **Don't change tracked files or commit until implementation starts.** The review covers the code as committed. In a spec review, don't edit the spec either, until `spec-revise`. A change to a tracked file, or a commit, ends the review's stops, and one made while a reviewer is working also rejects that reviewer's answer. **Untracked files are fine.** You can ask Session A for a research spike, for example, during a review or at a stop. It works in its own scratchpad unless you name a place, which keeps the spike out of the repo the reviewers read.
-- **Interruptions.** Each reviewer call has a 40-minute limit. If a call is interrupted, `xreview` never sends it again by itself, because the reviewer may already have answered. When an interrupted reviewer finished anyway, its answer is used. Otherwise the step is reported as uncertain, and saying "retry" sends it again. At a stop, if you ask for something else instead, the uncertain question is dropped, with nothing resent.
+- **Interruptions.** Each reviewer call has a 40-minute limit. If a call is interrupted, `xreview` never sends it again by itself, because the reviewer may already have answered. When an interrupted reviewer finished anyway, its answer is used. Otherwise the step is reported as uncertain, and saying "retry" sends it again. At a stop, if you ask for something else instead, the uncertain question is dropped, with nothing resent. If one of the two first reviews fails or is uncertain, the other finishes and is kept, and a retry sends only the one that didn't finish.
 - **If Session A closes,** the review stops. Run `/xreview:code-resume <name>` in any session to pick it up from the last finished step.
 - **Keeping your Mac awake.** While any `xreview` command runs, the Mac is kept from sleeping. At a stop it's kept awake for 1.5 hours after the last command, or until Session A closes. A Mac with its lid closed on battery still sleeps.
 - **Opening a reviewer at your desk.** At a stop, the status lists commands that open Session B and the Codex session directly, with the same limits as during the review. Chats there aren't recorded in the review. Don't open one while a step is running: the reviewer would get two messages at once.
@@ -157,6 +157,7 @@ Both reviewers can read all the code and run things to check their claims. Neith
 - **Session B** runs every turn inside Claude Code's sandbox, in Auto mode, with only the read, shell and web tools. Its shell commands can write only to temporary folders and have no network access; it looks things up with the web tools. It can't read other AI sessions' records, such as `~/.claude` and `~/.codex`, or your other reviews, unless the handoff or your messages name a file by its full path. It doesn't load your Claude Code settings files, which could widen its sandbox. Instead, its first message holds the repository's own `CLAUDE.md` and `AGENTS.md`, and the handoff carries your personal rules. Managed settings still apply: `xreview` stops if a managed settings file widens the sandbox, but can't see exclusions set by MDM profiles or server-managed settings. It runs in Claude Code's default output style, whatever yours is, so no Insight blocks reach Codex. If the sandbox can't start or Auto mode isn't available, `xreview` stops rather than run it unprotected.
 - **Codex** runs with its sandbox set to read-only and approvals set to never. Its prompt asks it to stay out of the same records, but nothing enforces that.
 - **Blind ranking.** Codex ranks first, so Session B's ranking doesn't exist yet. During Session B's ranking turn, the review's run folders and transcript are blocked from it, and Codex's ranking isn't in its message. The block lasts that one turn.
+- **Session B's own review.** During Session B's first turn, Session A's prompt to Codex, the review's run folders and transcript, and Codex's home folder are blocked from it, so its first look comes from the handoff alone. The block lasts that one turn. Session B's list is recorded once Codex's review is accepted, and Codex sees it only through Session B's rebuttal.
 
 `xreview` has been checked against `codex-cli 0.160.1` and Claude Code 2.1.319. A later version of either could change how a resumed session behaves.
 

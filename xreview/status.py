@@ -1,13 +1,13 @@
 """xreview status: where a review stands, on one screen.
 
-It shows the step being worked on and for how long, the working reviewer's
-tool count and last few actions, the most recent finished steps with their
-times, anything uncertain or failed with what to say next, and permission
-refusals counted apart from ordinary failures. At a stop it adds the
-commands that open each reviewer directly, with the review's limits.
-Opening one mid-step is unsafe: Claude would take a second writer and
-process a message twice. Status reads the review without changing it,
-except to restart the stop's wake hold.
+It shows each step being worked on and for how long, the working
+reviewers' tool counts and last few actions, the most recent finished
+steps with their times, anything uncertain or failed with what to say
+next, and permission refusals counted apart from ordinary failures. At
+a stop it adds the commands that open each reviewer directly, with the
+review's limits. Opening one mid-step is unsafe: Claude would take a
+second writer and process a message twice. Status reads the review
+without changing it, except to restart the stop's wake hold.
 """
 
 from __future__ import annotations
@@ -52,17 +52,20 @@ def lines_for(job: runner.Runner) -> list[str]:
         (r for r in steps if r["status"] == runner.LAUNCHED),
         key=lambda r: r["began"],
     )
-    if working and launched:
+    if working and len(launched) > 1:
+        lines.append(f"Review {job.name}: working on {len(launched)} steps.")
+        for rec in launched:
+            took = duration(time.time() - rec["began"])
+            lines.append(
+                f"  {rec['label']}, {took} so far. {progress(job, rec)}"
+            )
+    elif working and launched:
         rec = launched[-1]
         took = duration(time.time() - rec["began"])
         lines.append(
             f"Review {job.name}: working on {rec['label']}, {took} so far."
         )
-        found = counts(review, rec)
-        who = "Claude" if rec["provider"] == "claude" else "Codex"
-        what = "tool calls" if who == "Claude" else "commands run"
-        last = "; ".join(found["actions"]) or "none yet"
-        lines.append(f"{who}: {found['tools']} {what}. Last: {last}")
+        lines.append(progress(job, rec))
     elif working:
         lines.append(
             f"Review {job.name}: a command is running, between steps."
@@ -93,7 +96,12 @@ def lines_for(job: runner.Runner) -> list[str]:
         lines.append(f"{heading}:")
         for rec in finished[-FINISHED_SHOWN:]:
             took = duration(rec.get("ended", rec["began"]) - rec["began"])
-            lines.append(f"  {rec['label']}, {took}")
+            held = (
+                ", held until Codex's review is accepted"
+                if rec.get("held")
+                else ""
+            )
+            lines.append(f"  {rec['label']}, {took}{held}")
     if not working:
         for rec in steps:
             if rec["status"] == runner.UNCERTAIN:
@@ -123,6 +131,15 @@ def lines_for(job: runner.Runner) -> list[str]:
     if not working and st["stopped"] and not st["op"]:
         lines += reopen(job)
     return lines
+
+
+def progress(job: runner.Runner, rec: dict) -> str:
+    """A working reviewer's tool count and last few actions."""
+    found = counts(job.review, rec)
+    who = "Claude" if rec["provider"] == "claude" else "Codex"
+    what = "tool calls" if who == "Claude" else "commands run"
+    last = "; ".join(found["actions"]) or "none yet"
+    return f"{who}: {found['tools']} {what}. Last: {last}"
 
 
 def refusals(review: Path, steps: list[dict]) -> str:

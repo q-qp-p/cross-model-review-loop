@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on **Keep a Changelog** (https://keepachangelog.com/en/1.1.0/),
 and this project adheres to **Semantic Versioning** (https://semver.org/).
 
+## [0.5.0] - 2026-12-02
+
+### Changed
+
+- **Session B reviews on its own first** — In code and spec reviews, Session B's first turn looks for problems on its own, from the handoff, while Codex reviews. Neither sees the other's review until both are done; then Session B rebuts Codex's review in its second turn. A code review's first message to Session B changed on purpose.
+- **One failed first review keeps the other** — If Codex's review or Session B's own review fails, the other finishes and is kept, and a retry sends only the one that failed.
+- **Status shows both reviewers** — While Codex and Session B review side by side, `xreview status` shows each one's time, tool count and last actions.
+
+### Fixed
+
+- **Stash advice in spec reviews** — When other tracked files have uncommitted changes, a spec review names only those files to stash, so a plain `git stash` can't take the spec's own edits with it.
+- **A failed Codex turn is failed, not uncertain** — When Codex reports that its turn failed, the call exits 3, and a plain rerun retries it.
+- **Codex's error is shown** — A failed Codex call's message ends with the last error Codex reported, which it may not print on stderr.
+
 ## [0.4.0] - 2026-11-28
 
 ### Added
@@ -76,3 +90,4 @@ Guidelines:
 [0.2.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.2.0
 [0.3.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.3.0
 [0.4.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.4.0
+[0.5.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.5.0

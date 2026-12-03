@@ -699,3 +699,76 @@ def test_a_settings_file_over_claude_codes_limit_stops_the_call(
     with pytest.raises(claude.CallFailed, match="over Claude Code's"):
         call()
     assert not (repo.tmp / "claude-calls.jsonl").exists()
+
+
+# --- the start and finish halves ---------------------------------------------
+
+
+def test_both_reviewers_waited_on_together_answer_as_alone(
+    repo, folders, monkeypatch
+):
+    from xreview import procs
+    from xreview.providers import codex
+
+    monkeypatch.setenv("PATH", repo.env["PATH"])
+    monkeypatch.setenv("FAKE_CLAUDE_SLEEPS", json.dumps({"claude-": 0.5}))
+    places = {}
+    for name in (
+        "codex-together",
+        "claude-together",
+        "codex-alone",
+        "claude-alone",
+    ):
+        places[name] = repo.tmp / name
+        places[name].mkdir()
+    with procs.Calls() as calls:
+        first = codex.launch(
+            calls, "Review this.\n", repo.path, places["codex-together"]
+        )
+        second = claude.launch(
+            calls,
+            "Rebut this.\n",
+            repo.path,
+            places["claude-together"],
+            SESSION,
+            True,
+        )
+        assert procs.alive(first.pid, procs.identity(first.pid))
+        calls.wait()
+    reviewed = codex.finish(first, places["codex-together"])
+    rebutted = claude.finish(second, places["claude-together"], SESSION)
+    assert reviewed == codex.start(
+        "Review this.\n", repo.path, places["codex-alone"]
+    )
+    assert rebutted == claude.turn(
+        "Rebut this.\n", repo.path, places["claude-alone"], SESSION, True
+    )
+    assert rebutted == "FAKE-CLAUDE-ANSWER"
+    for name in ("claude-together", "claude-alone"):
+        assert (places[name] / "response.md").read_text() == rebutted
+
+
+@pytest.mark.parametrize(
+    "case, error, message",
+    [
+        ("startup_fail", claude.CallFailed, "exited before starting"),
+        ("error_after_work", claude.CallUncertain, "failed turn"),
+        ("timeout", claude.CallUncertain, "timed out after"),
+    ],
+)
+def test_the_finish_half_reads_how_the_turn_ended(
+    repo, run_dir, folders, monkeypatch, case, error, message
+):
+    from xreview import procs
+
+    monkeypatch.setattr(claude, "TIMEOUT_SECONDS", 1)
+    monkeypatch.setenv("PATH", repo.env["PATH"])
+    monkeypatch.setenv("FAKE_CLAUDE_CASE", case)
+    with procs.Calls() as calls:
+        started = claude.launch(
+            calls, "Rebut this.\n", repo.path, run_dir, SESSION, True
+        )
+        calls.wait()
+    with pytest.raises(error, match=message):
+        claude.finish(started, run_dir, SESSION)
+    assert not (run_dir / "response.md").exists()

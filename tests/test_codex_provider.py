@@ -187,3 +187,104 @@ def test_codex_that_cant_be_started_is_failed(repo, call):
     (broken / "codex").chmod(0o755)
     with pytest.raises(codex.CallFailed, match="couldn't be started"):
         call(PATH=f"{broken}:{repo.tools}")
+
+
+# --- the start and finish halves ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "case, error, message",
+    [
+        ("ok", None, None),
+        ("exit", codex.CallFailed, "exited with code 7"),
+        ("exit_after_start", codex.CallUncertain, "started the turn"),
+        ("timeout", codex.CallUncertain, "timed out after"),
+    ],
+)
+def test_the_finish_half_reads_how_the_call_ended(
+    repo, run_dir, monkeypatch, case, error, message
+):
+    from xreview import procs
+
+    monkeypatch.setattr(codex, "TIMEOUT_SECONDS", 1)
+    monkeypatch.setenv("PATH", repo.env["PATH"])
+    monkeypatch.setenv("FAKE_CODEX_CASE", case)
+    with procs.Calls() as calls:
+        started = codex.launch(calls, "Review this.\n", repo.path, run_dir)
+        calls.wait()
+    if error is None:
+        assert codex.finish(started, run_dir) == (SESSION, RESPONSE)
+        return
+    with pytest.raises(error, match=message):
+        codex.finish(started, run_dir)
+
+
+def test_a_turn_reported_as_failed_is_failed_whatever_the_exit_code(call):
+    # codex-cli 0.160.1 exits 1 after reporting turn.failed.
+    with pytest.raises(codex.CallFailed, match="reported a failed turn"):
+        call("turn_failed_exit")
+
+
+def test_a_turn_that_also_completed_isnt_taken_as_failed(run_dir):
+    events = [
+        {"type": "turn.started"},
+        {"type": "turn.failed", "error": {"message": "x"}},
+        {"type": "turn.completed"},
+    ]
+    (run_dir / "events.jsonl").write_text(
+        "".join(json.dumps(e) + "\n" for e in events)
+    )
+    assert codex.failed_turn(run_dir) is None
+
+
+REFUSED = (
+    "The 'gpt-6.2-sol' model is not supported when using Codex with a "
+    "ChatGPT account."
+)
+
+
+def test_a_failed_turn_gives_the_apis_own_words(call):
+    with pytest.raises(codex.CallFailed) as caught:
+        call("turn_failed_exit")
+    assert str(caught.value) == f"Codex reported a failed turn: {REFUSED}"
+
+
+def test_a_silent_exit_shows_codexs_last_reported_error(call):
+    with pytest.raises(codex.CallFailed) as caught:
+        call("silent_error")
+    assert str(caught.value) == (
+        "Codex exited with code 1. Last lines of stderr: (none)\n"
+        "Codex's last reported error: Something went wrong."
+    )
+
+
+def test_the_last_reported_error_follows_the_stderr_tail(call):
+    with pytest.raises(codex.CallFailed) as caught:
+        call("exit_with_errors")
+    assert str(caught.value).splitlines() == [
+        "Codex exited with code 7. Last lines of stderr:",
+        "stderr line 1",
+        "stderr line 2",
+        "Codex's last reported error: Something went wrong.",
+    ]
+
+
+@pytest.mark.parametrize(
+    "given, shown",
+    [
+        ('{"type":"error","error":{"message":"No model."}}', "No model."),
+        ('{"message":"Rate limited."}', "Rate limited."),
+        ("Plain words.", "Plain words."),
+        ('["not", "an object"]', '["not", "an object"]'),
+    ],
+)
+def test_an_api_error_in_json_is_cut_down_to_its_message(given, shown):
+    assert codex.plain(given) == shown
+
+
+def test_a_config_warning_isnt_shown_as_the_error(call):
+    with pytest.raises(codex.CallFailed) as caught:
+        call("only_warning")
+    assert str(caught.value) == (
+        "Codex exited with code 1. Last lines of stderr: (none)"
+    )

@@ -30,7 +30,23 @@ LOCK = "run.lock"
 DONE, LAUNCHED, FAILED, UNCERTAIN = "done", "launched", "failed", "uncertain"
 REVIEWER_PROMPT_SENT = "Reviewer prompt — sent to Codex"
 CODEX_REVIEW = "Step 2 — Codex review"
+OWN_REVIEW = "Step 2 — Claude's own review"
+# The two first reviews, which run side by side.
+CODEX_KEY, OWN_KEY = "run:codex-review", "run:own-review"
+# Added to a failure when the other first review finished, by the step kept.
+KEPT = {
+    OWN_KEY: "Claude's own review finished and is kept, so a retry sends "
+    "only Codex's review.",
+    CODEX_KEY: "Codex's review finished and is kept, so a retry sends only "
+    "Claude's own review.",
+}
 REBUTTAL = "Step 3 — Claude rebuttal"
+SET_ASIDE_HEADING = "Step 3 — Claude rebuttal — set aside"
+SET_ASIDE = (
+    "Claude's first turn started on an earlier version of xreview and hadn't "
+    "finished, so it was set aside unused. Claude starts again in a new "
+    "session, with its own review first."
+)
 REBUTTAL_SENT = "Step 3 — Claude rebuttal — sent to Codex"
 CODEX_RESPONSE = "Step 4 — Codex response"
 PLAN = "Step 5 — Claude final plan"
@@ -79,6 +95,13 @@ def crash(point: str) -> None:
     """Test hook: die abruptly at a named point, as a kill -9 would."""
     if os.environ.get("XREVIEW_TEST_CRASH") == point:
         os._exit(137)
+
+
+def stopped_waiting(stop: str, who: str, label: str) -> str:
+    return (
+        f"The runner was stopped ({stop}) while waiting for {who}, which "
+        f"was killed. {label} may have run."
+    )
 
 
 def write_atomic(path: Path, text: str) -> None:
@@ -146,6 +169,15 @@ class NeedsCall(Exception):
     """While a dropped operation is finished offline: a step has no
     finished answer, so finishing the operation would need a reviewer
     call."""
+
+
+class Ready:
+    """A step saved as launched and ready to send: launch starts its call
+    in a procs.Calls, and finish records how the call ended and returns
+    the answer."""
+
+    def __init__(self, rec: dict, launch, finish):
+        self.rec, self.launch, self.finish = rec, launch, finish
 
 
 class Lock:
@@ -405,8 +437,7 @@ class Runner:
                 rec["status"] = UNCERTAIN
                 self.save()
                 raise procs.CallUncertain(
-                    f"The runner was stopped ({exc}) while waiting for {who}, "
-                    f"which was killed. {rec['label']} may have run."
+                    stopped_waiting(str(exc), who, rec["label"])
                 ) from exc
         return finished(run_dir)
 
@@ -448,20 +479,34 @@ class Runner:
     ) -> str:
         """Send message to the review's Codex thread once, starting the
         thread if there's none, and return Codex's reply."""
+        found, resend = self.codex_settle(key)
+        if found is not None:
+            return found
+        if self.offline:
+            raise NeedsCall(received)
+        self.tree_check()
+        return self.send(
+            self.codex_ready(key, message, sent, received, resend)
+        )
+
+    def codex_settle(self, key: str) -> tuple[str | None, bool]:
+        """(Codex's reply, False) if the step has one, from this run or an
+        earlier one; otherwise (None, whether the next send is a resend)."""
         rec = self.st["steps"].get(key)
         if rec and rec["status"] == DONE:
-            return self.path(rec["out"]).read_text(encoding="utf-8")
-        expected = self.state["reviewer_session_id"]
+            return self.path(rec["out"]).read_text(encoding="utf-8"), False
         found, resend = self.pending(
             key, self.codex_finished, codex.DISPLAY_NAME
         )
         if found:
-            return self.codex_accept(self.st["steps"][key], *found)
-        if self.offline:
-            raise NeedsCall(received)
-        problems = cli.tree_problems(self.review, self.state)
-        if problems:
-            raise cli.CheckFailed("\n".join(problems))
+            return self.codex_accept(self.st["steps"][key], *found), False
+        return None, resend
+
+    def codex_ready(
+        self, key: str, message: str, sent: str, received: str, resend: bool
+    ) -> Ready:
+        """The step, saved as launched and ready to send."""
+        expected = self.state["reviewer_session_id"]
         if resend:
             message = self.resent(message)
         number = transcript.attempt(self.review, sent)
@@ -482,22 +527,31 @@ class Runner:
             message,
             f"{transcript.now()} · run {run_dir.name[:2]}",
         )
-        crash(f"{key}:before")
         where = run_dir.resolve()
-        try:
-            if expected is None:
-                session, reply = codex.start(
-                    message, Path.cwd(), where, self.recorder(rec)
+
+        def launch(calls: procs.Calls) -> procs.Call:
+            crash(f"{key}:before")
+            try:
+                return codex.launch(
+                    calls,
+                    message,
+                    Path.cwd(),
+                    where,
+                    expected,
+                    self.recorder(rec),
                 )
-            else:
-                session = expected
-                reply = codex.resume(
-                    expected, message, Path.cwd(), where, self.recorder(rec)
-                )
-        except (codex.CallFailed, codex.CallUncertain) as exc:
-            self.fail(rec, run_dir, exc, codex.DISPLAY_NAME)
-        crash(f"{key}:after")
-        return self.codex_accept(rec, session, reply)
+            except codex.CallFailed as exc:
+                self.fail(rec, run_dir, exc, codex.DISPLAY_NAME)
+
+        def finish(call: procs.Call) -> str:
+            try:
+                session, reply = codex.finish(call, where, expected)
+            except (codex.CallFailed, codex.CallUncertain) as exc:
+                self.fail(rec, run_dir, exc, codex.DISPLAY_NAME)
+            crash(f"{key}:after")
+            return self.codex_accept(rec, session, reply)
+
+        return Ready(rec, launch, finish)
 
     def codex_accept(self, rec: dict, session: str, reply: str) -> str:
         run_dir = self.path(rec["run"])
@@ -514,6 +568,7 @@ class Runner:
         )
         self.finish(rec)
         self.done(rec["label"], took, run_dir)
+        self.release()
         return reply
 
     # --- Claude steps --------------------------------------------------------
@@ -531,9 +586,28 @@ class Runner:
         """One Session B turn, once. The answer is saved to out (relative
         to the review folder) and, with a heading, recorded in the
         transcript. tag names the run folder; label names the step."""
+        found, resend = self.claude_settle(key)
+        if found is not None:
+            return found
+        if self.offline:
+            raise NeedsCall(label)
+        self.tree_check()
+        return self.send(
+            self.claude_ready(
+                key, tag, label, prompt, out, heading, blocked, resend
+            )
+        )
+
+    def claude_settle(self, key: str) -> tuple[str | None, bool]:
+        """(Session B's answer, False) if the step has one, from this run
+        or an earlier one; otherwise (None, whether the next send is a
+        resend). A held answer is still in its run folder."""
         rec = self.st["steps"].get(key)
         if rec and rec["status"] == DONE:
-            return self.path(rec["out"]).read_text(encoding="utf-8")
+            out = self.path(rec["out"])
+            if rec.get("held"):
+                out = self.path(rec["run"]) / "response.md"
+            return out.read_text(encoding="utf-8"), False
         session_of = rec["session"] if rec else None
         found, resend = self.pending(
             key,
@@ -541,12 +615,22 @@ class Runner:
             claude.DISPLAY_NAME,
         )
         if found is not None:
-            return self.claude_accept(self.st["steps"][key], found)
-        if self.offline:
-            raise NeedsCall(label)
-        problems = cli.tree_problems(self.review, self.state)
-        if problems:
-            raise cli.CheckFailed("\n".join(problems))
+            return self.claude_accept(self.st["steps"][key], found), False
+        return None, resend
+
+    def claude_ready(
+        self,
+        key: str,
+        tag: str,
+        label: str,
+        prompt: str,
+        out: str,
+        heading: str | None,
+        blocked: list[Path] | None,
+        resend: bool,
+    ) -> Ready:
+        """The step, saved as launched and ready to send. A first turn
+        starts a new session."""
         first = not self.st["claude_started"]
         if first:
             # A first turn that may have started its session can't reuse
@@ -564,35 +648,49 @@ class Runner:
             session=session,
             first=first,
         )
-        crash(f"{key}:before")
-        try:
-            runs = self.session_b()
-            text = claude.turn(
-                self.resent(prompt) if resend else prompt,
-                Path.cwd(),
-                run_dir.resolve(),
-                session,
-                first,
-                blocked,
-                self.recorder(rec),
-                review=self.review.resolve(),
-                shared=self.shared_paths(),
-                # With no model given, the one reported at setup keeps the
-                # whole review on one model.
-                model=runs["model"] or runs["reported"],
-                effort=runs["effort"],
-                choices=runs["choices"],
-            )
-        except (claude.CallFailed, claude.CallUncertain) as exc:
-            self.fail(rec, run_dir, exc, claude.DISPLAY_NAME)
-        crash(f"{key}:after")
-        return self.claude_accept(rec, text)
+        where = run_dir.resolve()
+
+        def launch(calls: procs.Calls) -> procs.Call:
+            crash(f"{key}:before")
+            try:
+                runs = self.session_b()
+                return claude.launch(
+                    calls,
+                    self.resent(prompt) if resend else prompt,
+                    Path.cwd(),
+                    where,
+                    session,
+                    first,
+                    blocked,
+                    self.recorder(rec),
+                    review=self.review.resolve(),
+                    shared=self.shared_paths(),
+                    # With no model given, the one reported at setup keeps
+                    # the whole review on one model.
+                    model=runs["model"] or runs["reported"],
+                    effort=runs["effort"],
+                    choices=runs["choices"],
+                )
+            except (claude.CallFailed, claude.CallUncertain) as exc:
+                self.fail(rec, run_dir, exc, claude.DISPLAY_NAME)
+
+        def finish(call: procs.Call) -> str:
+            try:
+                text = claude.finish(call, where, session)
+            except (claude.CallFailed, claude.CallUncertain) as exc:
+                self.fail(rec, run_dir, exc, claude.DISPLAY_NAME)
+            crash(f"{key}:after")
+            return self.claude_accept(rec, text)
+
+        return Ready(rec, launch, finish)
 
     def claude_accept(self, rec: dict, text: str) -> str:
         run_dir = self.path(rec["run"])
         self.check_tree(rec, run_dir, claude.DISPLAY_NAME)
         if rec["first"]:
             self.st["claude_started"] = True
+        if rec["key"] == OWN_KEY:
+            return self.hold_own_review(rec, text)
         write_atomic(self.path(rec["out"]), text)
         crash(f"{rec['key']}:saved")
         took = cli.duration(time.time() - rec["began"])
@@ -607,7 +705,84 @@ class Runner:
         self.done(rec["label"], took, run_dir)
         return text
 
+    def hold_own_review(self, rec: dict, text: str) -> str:
+        """Accept Session B's own review, but leave it in its run folder
+        until release() records it."""
+        run_dir = self.path(rec["run"])
+        write_atomic(run_dir / "response.md", text)
+        rec["held"] = True
+        self.finish(rec)
+        crash(f"{rec['key']}:saved")
+        self.done(
+            rec["label"], cli.duration(rec["ended"] - rec["began"]), run_dir
+        )
+        self.release()
+        return text
+
+    def release(self) -> None:
+        """Record Session B's held own review, in messages/ and the
+        transcript, once Codex's Step 2 review is accepted, so the
+        transcript keeps Codex's review first."""
+        rec = self.st["steps"].get(OWN_KEY)
+        review = self.st["steps"].get(CODEX_KEY)
+        if not (rec and rec.get("held") and review):
+            return
+        if review["status"] != DONE:
+            return
+        run_dir = self.path(rec["run"])
+        text = (run_dir / "response.md").read_text(encoding="utf-8")
+        write_atomic(self.path(rec["out"]), text)
+        took = cli.duration(rec["ended"] - rec["began"])
+        transcript.append_once(
+            self.review,
+            rec["heading"],
+            text,
+            f"{transcript.now()} · run {run_dir.name[:2]} · {took}",
+        )
+        rec["held"] = False
+        self.save()
+
     # --- shared by both ------------------------------------------------------
+
+    def send(self, ready: Ready) -> str:
+        """Send a step by itself and return its answer."""
+        return ready.finish(procs.alone(ready.launch))
+
+    def side_by_side(self, ready: list[Ready]) -> dict[str, Exception]:
+        """Send the steps together, each finished as its call ends. One
+        that ends badly leaves the others to finish. Returns the error of
+        each that did, by step."""
+        failed: dict[str, Exception] = {}
+        launched: dict[procs.Call, Ready] = {}
+
+        def finish(call: procs.Call) -> None:
+            step = launched[call]
+            try:
+                step.finish(call)
+            except (procs.CallFailed, procs.CallUncertain) as exc:
+                failed[step.rec["key"]] = exc
+
+        calls = procs.Calls()
+        try:
+            with calls:
+                for step in ready:
+                    try:
+                        launched[step.launch(calls)] = step
+                    except (procs.CallFailed, procs.CallUncertain) as exc:
+                        failed[step.rec["key"]] = exc
+                calls.wait(finish)
+        except procs.Stopped:
+            for call in calls.calls:
+                if call.stopped:
+                    finish(call)
+        return failed
+
+    def tree_check(self) -> None:
+        """The tree check before a send: a problem stops the run before
+        anything is sent or saved."""
+        problems = cli.tree_problems(self.review, self.state)
+        if problems:
+            raise cli.CheckFailed("\n".join(problems))
 
     def check_tree(self, rec: dict, run_dir: Path, who: str) -> None:
         """The tree check after a call: an answer given while HEAD moved or
@@ -695,23 +870,13 @@ class Runner:
             if problems:
                 raise cli.CheckFailed("\n".join(problems))
         self.setup_check()
-        prompt = (self.review / "reviewer-prompt.md").read_text(
-            encoding="utf-8"
-        )
-        feedback = self.codex_step(
-            "run:codex-review", prompt, REVIEWER_PROMPT_SENT, CODEX_REVIEW
-        )
+        self.set_aside_old_first_turn()
+        feedback = self.first_reviews()
         rebuttal = self.claude_step(
             "run:rebuttal",
             "rebuttal",
             REBUTTAL,
-            join(
-                self.template("runner/session-b-header"),
-                self.template("runner/first-turn"),
-                *self.repo_instructions(),
-                self.template(self.steps["rebuttal"]),
-                feedback,
-            ),
+            join(self.template(self.steps["rebuttal"]), feedback),
             "messages/03-rebuttal.md",
         )
         response = self.codex_step(
@@ -757,6 +922,149 @@ class Runner:
             if self.st["decisions"]:
                 self.ranking_round(1, sorted(self.numbers()))
         self.stop()
+
+    def first_reviews(self) -> str:
+        """Codex's Step 2 review and Session B's own review, sent side by
+        side. Both steps are settled first: a reviewer an earlier run left
+        working is waited for, and a finished answer is used. Then, unless
+        one is uncertain without --retry-uncertain, whatever has no answer
+        is sent, with one tree check before. Returns Codex's review once
+        both are accepted."""
+        rebuttal = self.st["steps"].get("run:rebuttal")
+        if rebuttal and rebuttal["status"] == DONE:
+            # An earlier version's Step 3 was Session B's first turn.
+            review = self.st["steps"][CODEX_KEY]
+            return self.path(review["out"]).read_text(encoding="utf-8")
+        settled, failed = {}, {}
+        for key, settle in (
+            (CODEX_KEY, self.codex_settle),
+            (OWN_KEY, self.claude_settle),
+        ):
+            try:
+                settled[key] = settle(key)
+            except (procs.CallFailed, procs.CallUncertain) as exc:
+                failed[key] = exc
+                if isinstance(exc.__cause__, procs.Stopped):
+                    other = OWN_KEY if key == CODEX_KEY else CODEX_KEY
+                    killed = self.kill_earlier(other, str(exc.__cause__))
+                    if killed:
+                        failed[other] = killed
+                    raise self.first_failure(failed) from exc
+        if failed:
+            raise self.first_failure(failed)
+        review, review_resend = settled[CODEX_KEY]
+        own, own_resend = settled[OWN_KEY]
+        ready = []
+        if review is None or own is None:
+            self.tree_check()
+        if review is None:
+            prompt = (self.review / "reviewer-prompt.md").read_text(
+                encoding="utf-8"
+            )
+            ready.append(
+                self.codex_ready(
+                    CODEX_KEY,
+                    prompt,
+                    REVIEWER_PROMPT_SENT,
+                    CODEX_REVIEW,
+                    review_resend,
+                )
+            )
+        if own is None:
+            ready.append(
+                self.claude_ready(
+                    OWN_KEY,
+                    "own review",
+                    OWN_REVIEW,
+                    join(
+                        self.template("runner/session-b-header"),
+                        self.template("runner/first-turn"),
+                        *self.repo_instructions(),
+                        self.template("runner/own-review"),
+                    ),
+                    "messages/02-own-review.md",
+                    OWN_REVIEW,
+                    self.first_blocked(),
+                    own_resend,
+                )
+            )
+        failed = self.side_by_side(ready)
+        if failed:
+            raise self.first_failure(failed)
+        self.release()
+        return self.path(self.st["steps"][CODEX_KEY]["out"]).read_text(
+            encoding="utf-8"
+        )
+
+    def set_aside_old_first_turn(self) -> None:
+        """Set aside an earlier version's unfinished first Session B turn,
+        which it sent as Step 3: its reviewer is waited for if still
+        running, its answer is never used, and Session B starts again in a
+        new session, with its own review first."""
+        rec = self.st["steps"].get("run:rebuttal")
+        if not rec or not rec.get("first") or rec["status"] == DONE:
+            return
+        if rec["status"] in (LAUNCHED, UNCERTAIN):
+            self.settle(rec, lambda run_dir: None, claude.DISPLAY_NAME)
+        # 0.4.0 wrote the answer before saving the step as done, and the
+        # first turn's block doesn't cover messages/.
+        out = self.path(rec["out"])
+        for name in (out.name, out.name + ".tmp"):
+            with contextlib.suppress(FileNotFoundError):
+                os.replace(out.parent / name, self.path(rec["run"]) / name)
+        transcript.append_once(
+            self.review, SET_ASIDE_HEADING, SET_ASIDE, transcript.now()
+        )
+        del self.st["steps"]["run:rebuttal"]
+        self.st.setdefault("set_aside", []).append(rec)
+        self.st["claude_started"] = False
+        self.save()
+
+    def first_failure(self, failed: dict[str, Exception]) -> Exception:
+        """One error for the first reviews that ended badly, Codex's first:
+        uncertain if either is, otherwise failed. When only one did and the
+        other finished, it says the other is kept."""
+        messages = [
+            str(failed[k]) for k in (CODEX_KEY, OWN_KEY) if k in failed
+        ]
+        if len(failed) == 1:
+            (key,) = failed
+            other = OWN_KEY if key == CODEX_KEY else CODEX_KEY
+            if self.st["steps"].get(other, {}).get("status") == DONE:
+                messages.append(KEPT[other])
+        uncertain = any(
+            isinstance(exc, procs.CallUncertain) for exc in failed.values()
+        )
+        kind = procs.CallUncertain if uncertain else procs.CallFailed
+        return kind("\n".join(messages))
+
+    def kill_earlier(self, key: str, stop: str) -> Exception | None:
+        """On a stop while waiting for an earlier run's reviewer, the other
+        first review's reviewer, if still running, is killed too and its
+        step left uncertain."""
+        rec = self.st["steps"].get(key)
+        if not rec or rec["status"] not in (LAUNCHED, UNCERTAIN):
+            return None
+        pid, started = rec.get("pid"), rec.get("started")
+        if not pid:
+            run_dir = str(self.path(rec["run"]).resolve())
+            pid, started = procs.find(run_dir) or (None, None)
+        if not procs.alive(pid, started):
+            return None
+        procs.kill_group(pid)
+        rec["status"] = UNCERTAIN
+        self.save()
+        module = claude if rec["provider"] == "claude" else codex
+        who = module.DISPLAY_NAME
+        return procs.CallUncertain(stopped_waiting(stop, who, rec["label"]))
+
+    def first_blocked(self) -> list[Path]:
+        """What Session B's own review can't read, on every send: every
+        copy of Codex's review, and Session A's prompt to Codex."""
+        return [
+            *self.codex_copies(),
+            (self.review / "reviewer-prompt.md").resolve(),
+        ]
 
     # --- the open decisions --------------------------------------------------
 
@@ -923,7 +1231,7 @@ class Runner:
         self.save()
 
     def codex_copies(self) -> list[Path]:
-        """Everywhere a copy of Codex's ranking is kept: the review's run
+        """Everywhere a copy of Codex's answers is kept: the review's run
         folders, its transcript, and Codex's own home folder."""
         home = os.environ.get("CODEX_HOME") or Path.home() / ".codex"
         return [

@@ -14,6 +14,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -57,6 +58,8 @@ WORDS = {
         "first_stop": "20 to 30 minutes",
     },
 }
+TRACKED_CHANGED = "Tracked files changed during the call:"
+SPEC_CHANGED = "The spec has changed since the review started"
 # Every placeholder a template can hold that only a review can fill.
 PLACEHOLDERS = {"base", "head", "spec", "branch", *WORDS["code"]}
 
@@ -152,14 +155,21 @@ def branch() -> str | None:
 
 
 def tracked(spec: Path) -> str | None:
-    """The spec's path in this repo if the index has it (a staged spec
-    counts), or None. Run from the repo root."""
+    """The spec's path in this repo if the index or HEAD has it (a staged
+    spec counts), or None. Run from the repo root."""
     root = Path.cwd().resolve()
     if not spec.is_relative_to(root):
         return None
     path = str(spec.relative_to(root))
     listed = git_out("ls-files", "-z", "--", f":(literal){path}")
-    return path if path in listed.split("\0") else None
+    if path in listed.split("\0"):
+        return path
+    # git(), not git_out(): a repo without a HEAD has nothing there.
+    head = git(
+        "ls-tree", "-z", "--name-only", "HEAD", "--", f":(literal){path}"
+    )
+    found = head.returncode == 0 and path in head.stdout.split("\0")
+    return path if found else None
 
 
 def uncommitted(spec: Path | None = None) -> str:
@@ -173,13 +183,33 @@ def uncommitted(spec: Path | None = None) -> str:
     return git_out(*args).rstrip()
 
 
+def stash_command(spec: Path) -> str:
+    """The command that stashes what uncommitted() lists, never a spec this
+    repo tracks, quoted for the shell. Its paths are read from the repo's
+    top folder, so it works from any folder; a `.` would take a spec in the
+    folder it's run from. A plain stash can't touch an untracked spec."""
+    path = tracked(spec)
+    if not path:
+        return "git stash push"
+    keep = shlex.quote(f":(top,exclude,literal){path}")
+    return f"git stash push -- :/ {keep}"
+
+
 def refuse_uncommitted(spec: Path | None = None) -> None:
     changes = uncommitted(spec)
-    if changes:
+    if not changes:
+        return
+    if spec is None:
         raise CheckFailed(
             "uncommitted changes to tracked files; commit or stash them "
             f"first:\n{changes}"
         )
+    # A plain `git stash` would take a tracked spec's own edits too.
+    raise CheckFailed(
+        "uncommitted changes to tracked files; commit them, or stash only "
+        f"these files, first:\n{changes}\nTo stash only them: "
+        f"`{stash_command(spec)}`"
+    )
 
 
 # --- prepare ----------------------------------------------------------------
@@ -391,7 +421,7 @@ def spec_changed(review: Path, state: dict) -> str | None:
     except OSError:
         pass
     return (
-        f"The spec has changed since the review started: `{spec}`. This "
+        f"{SPEC_CHANGED}: `{spec}`. This "
         f"review covers the version in `{copy}`. To keep this review, copy "
         f"that file back to `{spec}`. To review the new version instead, run "
         "/xreview:spec-review again in the session that wrote the spec."
@@ -419,11 +449,19 @@ def tree_problems(review: Path, state: dict) -> list[str]:
             "that wrote the code."
         )
     problems += filter(None, [spec_changed(review, state)])
-    changes = uncommitted(frozen_spec(state))
-    if changes:
+    spec = frozen_spec(state)
+    changes = uncommitted(spec)
+    if changes and spec is None:
         problems.append(
             "uncommitted changes to tracked files; stash them to keep this "
             f"review (a commit would move HEAD):\n{changes}"
+        )
+    elif changes:
+        problems.append(
+            f"uncommitted changes to tracked files:\n{changes}\nStash only "
+            f"these files to keep this review: `{stash_command(spec)}`. A "
+            "commit would move HEAD, and a plain `git stash` would also "
+            "stash the spec's own edits."
         )
     return problems
 
@@ -548,7 +586,19 @@ def record_failure(
         summary = (
             "The response was rejected: the tree changed during the call."
         )
-    restore = ["Restore the tree before any retry."] if changed else []
+    restore = []
+    if changed:
+        restore = ["Restore the tree before any retry."]
+        spec_review = review_type(transcript.read_state(review)) == "spec"
+        if (
+            spec_review
+            and any(c.startswith(TRACKED_CHANGED) for c in changed)
+            and not any(c.startswith(SPEC_CHANGED) for c in changed)
+        ):
+            restore = [
+                "Restore only the tracked files listed above before any "
+                "retry, not the spec."
+            ]
     details = "\n\n".join(
         [summary, *changed, *restore, f"Diagnostics: `{run_dir}/`"]
     )

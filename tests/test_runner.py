@@ -20,14 +20,17 @@ import time
 import pytest
 
 from xreview import cli
+from xreview.runner import join
 
 ROOT = Path(__file__).resolve().parents[1]
 XREVIEW = ROOT / "bin" / "xreview"
-# Code review's texts as 0.3.0 sent them, which a code review still sends.
-RELEASED = ROOT / "tests" / "fixtures" / "0.3.0"
+# Code review's texts as last approved. A deliberate change to one updates
+# its copy in the same commit.
+RELEASED = ROOT / "tests" / "fixtures" / "code-review"
 SESSION = "01a11457-66e5-73e3-8c89-991f3b54c198"  # the fake codex's thread
 ANSWERS = {
     "claude": {
+        "own-review": "FAKE-OWN-REVIEW",
         "rebuttal": "FAKE-REBUTTAL",
         "plan": "FAKE-PLAN",
         "decision-copy": "NONE",
@@ -40,6 +43,7 @@ ANSWERS = {
 HEADINGS = [
     "Reviewer prompt — sent to Codex",
     "Step 2 — Codex review",
+    "Step 2 — Claude's own review",
     "Step 3 — Claude rebuttal — sent to Codex",
     "Step 4 — Codex response",
     "Step 5 — Claude final plan",
@@ -164,17 +168,33 @@ def resend_note() -> str:
     return (ROOT / "templates/runner/resend-note.md").read_text().rstrip("\n")
 
 
+def first_turn(review, *notes: str) -> str:
+    """A code review's first Session B message, from the saved texts."""
+    parts = [
+        (RELEASED / "runner/session-b-header.md").read_text(),
+        f"The review folder is `.reviews/{review.name}/`. First read "
+        f"`.reviews/{review.name}/claude-handoff.md` and everything it "
+        "lists. Then do this step:",
+        *notes,
+        (RELEASED / "runner/own-review.md").read_text(),
+    ]
+    return "\n\n".join(part.rstrip("\n") for part in parts) + "\n"
+
+
 # --- the normal path ---------------------------------------------------------
 
 
 def test_a_run_reaches_claudes_plan_in_order(review):
     result = review.run()
     assert result.returncode == 0, result.stderr
-    setup, rebuttal, plan, copy = review.calls("claude")
+    setup, own, rebuttal, plan, copy = review.calls("claude")
     assert len(review.calls("codex")) == 2
     assert "--no-session-persistence" in setup["argv"]
-    assert rebuttal["new"] and not plan["new"] and not copy["new"]
-    assert rebuttal["session"] == plan["session"] == copy["session"]
+    assert own["new"]
+    assert not rebuttal["new"] and not plan["new"] and not copy["new"]
+    assert {c["session"] for c in (own, rebuttal, plan, copy)} == {
+        own["session"]
+    }
     assert all(
         call["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
         for call in review.calls("claude")
@@ -191,15 +211,10 @@ def test_a_run_reaches_claudes_plan_in_order(review):
 def test_each_message_carries_what_its_step_needs(review):
     review.run()
     state = json.loads((review.path / "state.json").read_text())
-    _, rebuttal, plan, _ = review.calls("claude")
-    header = (RELEASED / "runner/session-b-header.md").read_text()
-    assert rebuttal["prompt"].startswith(header.rstrip("\n") + "\n\n")
-    assert (
-        f"First read `.reviews/{review.name}/claude-handoff.md` and "
-        "everything it lists. Then do this step:" in rebuttal["prompt"]
-    )
+    _, own, rebuttal, plan, _ = review.calls("claude")
+    assert own["prompt"] == first_turn(review)
     step3 = cli.fill(cli.read_template("code/step3-claude-rebuttal"), state)
-    assert step3.rstrip("\n") + "\n\nFAKE-CODEX-REVIEW\n" in rebuttal["prompt"]
+    assert rebuttal["prompt"] == step3.rstrip("\n") + "\n\nFAKE-CODEX-REVIEW\n"
     step5 = cli.fill(cli.read_template("code/step5-claude-plan"), state)
     assert plan["prompt"] == step5.rstrip("\n") + "\n\nFAKE-CODEX-RESPONSE\n"
     first, second = review.calls("codex")
@@ -218,11 +233,10 @@ def test_a_review_started_on_0_3_0_runs_as_code(review):
     path.write_text(json.dumps(state))
     result = review.run()
     assert result.returncode == 0, result.stderr
-    header = (RELEASED / "runner/session-b-header.md").read_text()
-    rebuttal = review.calls("claude")[1]["prompt"]
-    assert rebuttal.startswith(header.rstrip("\n") + "\n\n")
+    _, own, rebuttal = review.calls("claude")[:3]
+    assert own["prompt"] == first_turn(review)
     step3 = cli.fill(cli.read_template("code/step3-claude-rebuttal"), state)
-    assert step3.rstrip("\n") in rebuttal
+    assert rebuttal["prompt"] == step3.rstrip("\n") + "\n\nFAKE-CODEX-REVIEW\n"
 
 
 def test_session_b_gets_the_repos_own_instruction_files(repo):
@@ -236,23 +250,18 @@ def test_session_b_gets_the_repos_own_instruction_files(repo):
     )
     result = review.run()
     assert result.returncode == 0, result.stderr
-    rebuttal = review.calls("claude")[1]["prompt"]
+    own = review.calls("claude")[1]["prompt"]
     template = (RELEASED / "runner/repo-instructions.md").read_text()
-    intro = template.split("{files}")[0].rstrip("\n")
     shown = "`CLAUDE.md`:\n\n````\nUse tabs.\n```sh\nmake test\n```\n````"
-    assert intro + "\n\n" + shown + "\n\n" in rebuttal
-    assert rebuttal.index("Then do this step:") < rebuttal.index(intro)
-    state = json.loads((review.path / "state.json").read_text())
-    step3 = cli.fill(cli.read_template("code/step3-claude-rebuttal"), state)
-    step3 = step3.splitlines()[0]
-    assert rebuttal.index(shown) < rebuttal.index(step3)
-    assert "DOCS-RULES" not in rebuttal and "PRIVATE-NOTE" not in rebuttal
+    assert own == first_turn(review, template.replace("{files}", shown))
+    assert "DOCS-RULES" not in own and "PRIVATE-NOTE" not in own
 
 
 def test_without_instruction_files_the_first_message_is_unchanged(review):
     review.run()
-    rebuttal = review.calls("claude")[1]["prompt"]
-    assert "instruction files" not in rebuttal
+    own = review.calls("claude")[1]["prompt"]
+    assert own == first_turn(review)
+    assert "instruction files" not in own
 
 
 def flag_value(call: dict, flag: str) -> str | None:
@@ -353,10 +362,11 @@ def test_a_crash_before_a_claude_call_is_uncertain_and_nothing_is_resent(
     result = review.run("--retry-uncertain")
     assert result.returncode == 0, result.stderr
     calls = review.calls("claude")
-    resent = calls[1] if key == "run:rebuttal" else calls[2]
+    resent = calls[2] if key == "run:rebuttal" else calls[3]
     assert resent["prompt"].startswith(resend_note() + "\n\n")
-    # The plan resumes the rebuttal's session, resent or not.
-    assert calls[2]["session"] == calls[1]["session"]
+    # Step 3 and the plan resume the first turn's session, resent or not.
+    assert calls[1]["session"] == calls[2]["session"] == calls[3]["session"]
+    assert not calls[2]["new"] and not calls[3]["new"]
     assert review.headings() == HEADINGS
 
 
@@ -408,8 +418,9 @@ def test_a_reviewer_still_running_after_its_runner_died_is_waited_for(
     result = review.run(**sleeps)
     assert result.returncode == 0, result.stderr
     assert "from an earlier run; waiting for it to finish" in result.stderr
-    # Setup check, rebuttal, plan and copy; review and response: none resent.
-    assert review.counts() == (4, 2)
+    # Setup check, own review, rebuttal, plan and copy; review and response:
+    # none resent.
+    assert review.counts() == (5, 2)
     assert review.headings() == HEADINGS
 
 
@@ -487,14 +498,15 @@ def test_an_uncertain_call_is_resent_only_on_request(review):
 
 
 def test_a_resent_first_turn_starts_a_new_session(review):
-    cases = json.dumps({"rebuttal": "error_after_work"})
+    cases = json.dumps({"own-review": "error_after_work"})
     assert review.run(FAKE_CLAUDE_CASES=cases).returncode == 4
     result = review.run("--retry-uncertain")
     assert result.returncode == 0, result.stderr
-    _, first, resent, plan, _ = review.calls("claude")
+    _, first, resent, rebuttal, plan, _ = review.calls("claude")
     assert first["new"] and resent["new"]
     assert resent["session"] != first["session"]
-    assert plan["session"] == resent["session"] and not plan["new"]
+    for later in (rebuttal, plan):
+        assert later["session"] == resent["session"] and not later["new"]
 
 
 def test_a_failed_setup_check_stops_before_any_codex_call(review):
@@ -788,7 +800,7 @@ def test_ask_claude_carries_the_words_unchanged_to_the_same_session(
     assert result.returncode == 0, result.stderr
     question = stopped.calls("claude")[-1]
     assert question["prompt"] == WORDS
-    rebuttal = stopped.calls("claude")[1]
+    rebuttal = stopped.calls("claude")[2]
     assert question["session"] == rebuttal["session"] and not question["new"]
     headings = stopped.headings()
     assert headings[-2:] == [
@@ -902,7 +914,7 @@ def test_ask_codex_with_no_open_decisions_sends_the_words_alone(review):
         "Question 1 for Codex — sent to Codex",
         "Question 1 for Codex — answer",
     ]
-    assert len(review.calls("claude")) == 4  # no merge
+    assert len(review.calls("claude")) == 5  # no merge
     assert "Codex's answer to question 1:" in result.stdout
 
 
@@ -1223,7 +1235,7 @@ def test_without_decision_rounds_the_plan_ends_with_claudes_own_part_4(
     template = (ROOT / "templates/runner/plan-part4-alone.md").read_text()
     plan = claude_call(review, "claude-plan")
     assert plan["prompt"].endswith(template)
-    assert len(review.calls("claude")) == 3  # no decision copy or ranking
+    assert len(review.calls("claude")) == 4  # no decision copy or ranking
     assert len(review.calls("codex")) == 2
     assert review.headings() == HEADINGS
     report = (review.path / "report.md").read_text()
@@ -1609,13 +1621,25 @@ def test_a_spec_review_sends_the_spec_prompts(spec_review):
     result = spec_review.run()
     assert result.returncode == 0, result.stderr
     state = json.loads((spec_review.path / "state.json").read_text())
-    _, rebuttal, plan, _ = spec_review.calls("claude")
-    assert rebuttal["prompt"].startswith(
+    _, own, rebuttal, plan, _ = spec_review.calls("claude")
+    texts = [
+        cli.fill(cli.read_template(name), state).replace(
+            "{name}", spec_review.name
+        )
+        for name in (
+            "runner/session-b-header",
+            "runner/first-turn",
+            "runner/own-review",
+        )
+    ]
+    assert own["prompt"] == join(*texts)
+    assert texts[0].startswith(
         "You are Session B, a fresh Claude session in a cross-model spec "
         "review."
     )
+    assert "look for problems in the spec on your own." in texts[2]
     step3 = cli.read_template("spec/step3-claude-rebuttal").rstrip("\n")
-    assert rebuttal["prompt"].endswith(f"{step3}\n\nFAKE-CODEX-REVIEW\n")
+    assert rebuttal["prompt"] == f"{step3}\n\nFAKE-CODEX-REVIEW\n"
     step5 = cli.read_template("spec/step5-claude-plan").rstrip("\n")
     assert plan["prompt"] == f"{step5}\n\nFAKE-CODEX-RESPONSE\n"
     first, second = spec_review.calls("codex")
@@ -1697,3 +1721,737 @@ def test_a_spec_changed_during_a_call_rejects_its_answer(spec_review):
     shutil.copyfile(spec_review.path / "spec-reviewed.md", spec)
     result = spec_review.run()
     assert result.returncode == 0, result.stderr
+
+
+# --- Session B's own review, alongside Codex's -------------------------------
+
+OWN = "Step 2 — Claude's own review"
+MARK = "FAKE-FIRST-REVIEW-MARK"
+
+
+def own_calls(review) -> list[dict]:
+    return [c for c in review.calls("claude") if "own-review" in c["argv"][-1]]
+
+
+def wait_for(check, timeout: float = 15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            found = check()
+        except (FileNotFoundError, ValueError, KeyError):
+            found = None
+        if found:
+            return found
+        time.sleep(0.05)
+    raise AssertionError("timed out waiting")
+
+
+def test_codex_and_claude_review_at_the_same_time(review):
+    from xreview import procs
+
+    runner = review.background(
+        FAKE_CODEX_SLEEPS=json.dumps({"codex-review": 2}),
+        FAKE_CLAUDE_SLEEPS=json.dumps({"own-review": 2}),
+    )
+    codex = wait_for(lambda: review.step("run:codex-review").get("pid"))
+    claude = wait_for(lambda: review.step("run:own-review").get("pid"))
+    started = (
+        review.step("run:codex-review")["started"],
+        review.step("run:own-review")["started"],
+    )
+    assert procs.alive(codex, started[0]) and procs.alive(claude, started[1])
+    assert runner.wait(timeout=60) == 0
+    setup, own = review.calls("claude")[:2]
+    assert "--no-session-persistence" in setup["argv"]
+    assert own["new"] and "-claude-own-review/" in own["argv"][-1]
+    assert review.headings() == HEADINGS
+
+
+@pytest.mark.parametrize("slower", ["codex-review", "own-review"])
+def test_codexs_review_comes_first_whichever_finishes_first(review, slower):
+    variable = (
+        "FAKE_CODEX_SLEEPS" if "codex" in slower else "FAKE_CLAUDE_SLEEPS"
+    )
+    result = review.run(**{variable: json.dumps({slower: 1.5})})
+    assert result.returncode == 0, result.stderr
+    done = re.findall(r"^xreview: (Step 2 — .+?): done", result.stderr, re.M)
+    labels = {"codex-review": "Step 2 — Codex review", "own-review": OWN}
+    assert done[-1] == labels[slower]
+    assert review.headings() == HEADINGS
+    own = (review.path / "messages/02-own-review.md").read_text()
+    assert own == "FAKE-OWN-REVIEW"
+    for call in review.calls("codex"):
+        assert "FAKE-OWN-REVIEW" not in call["stdin"]
+
+
+def test_claudes_own_review_is_held_while_codex_works(review):
+    runner = review.background(
+        FAKE_CODEX_SLEEPS=json.dumps({"codex-review": 3})
+    )
+    held = wait_for(
+        lambda: review.step("run:own-review").get("status") == "done"
+        and review.step("run:own-review")
+    )
+    assert review.step("run:codex-review")["status"] == "launched"
+    assert held["held"] is True
+    assert not (review.path / "messages/02-own-review.md").exists()
+    assert "FAKE-OWN-REVIEW" not in review.transcript()
+    response = review.path / held["run"] / "response.md"
+    assert response.read_text() == "FAKE-OWN-REVIEW"
+    assert runner.wait(timeout=60) == 0
+    assert review.step("run:own-review")["held"] is False
+    assert review.headings() == HEADINGS
+
+
+def test_when_codex_fails_claudes_review_stays_held_until_its_retry(review):
+    result = review.run(FAKE_CODEX_CASES=json.dumps({"codex-review": "exit"}))
+    assert result.returncode == 3, result.stderr
+    held = review.step("run:own-review")
+    assert held["status"] == "done" and held["held"] is True
+    assert not (review.path / "messages/02-own-review.md").exists()
+    assert "FAKE-OWN-REVIEW" not in review.transcript()
+    assert len(review.calls("claude")) == 2  # the setup check, the own review
+    result = review.run()
+    assert result.returncode == 0, result.stderr
+    assert len(own_calls(review)) == 1
+    headings = review.headings()
+    retried = headings.index("Step 2 — Codex review (attempt 2)")
+    assert headings[retried + 1] == OWN
+    assert len(review.calls("codex")) == 3  # the review twice, the response
+
+
+def test_when_claudes_review_fails_codexs_is_kept_and_step_3_waits(review):
+    cases = json.dumps({"own-review": "startup_fail"})
+    result = review.run(FAKE_CLAUDE_CASES=cases)
+    assert result.returncode == 3, result.stderr
+    text = review.transcript()
+    assert "## Step 2 — Codex review\n" in text
+    assert f"## {OWN} (FAILED)" in text
+    assert not any("rebuttal" in c["argv"][-1] for c in review.calls("claude"))
+    result = review.run()
+    assert result.returncode == 0, result.stderr
+    assert len(review.calls("codex")) == 2  # the review once, the response
+    assert len(own_calls(review)) == 2
+
+
+def test_a_held_review_left_by_a_crash_is_recorded_without_resending(review):
+    sleeps = {"FAKE_CODEX_SLEEPS": json.dumps({"codex-review": 3})}
+    crash = {"XREVIEW_TEST_CRASH": "run:own-review:saved"}
+    assert review.run(**sleeps, **crash).returncode == 137
+    assert review.step("run:own-review")["held"] is True
+    result = review.run(**sleeps)
+    assert result.returncode == 0, result.stderr
+    assert "from an earlier run; waiting for it to finish" in result.stderr
+    assert len(own_calls(review)) == 1
+    assert len(review.calls("codex")) == 2
+    assert review.headings() == HEADINGS
+
+
+def first_reviews_env(review, **extra: str) -> dict[str, str]:
+    """Codex's review carries MARK, Codex keeps its sessions in CODEX_HOME,
+    and every Claude call looks for readable copies of MARK."""
+    home = review.repo.tmp / "codex-home"
+    roots = [
+        str(review.path),
+        str(home),
+        review.repo.env["CLAUDE_CONFIG_DIR"],
+        review.repo.env["CLAUDE_CODE_TMPDIR"],
+    ]
+    answers = {**ANSWERS["codex"], "codex-review": f"FAKE-CODEX-REVIEW {MARK}"}
+    return {
+        "CODEX_HOME": str(home),
+        "FAKE_CODEX_ANSWERS": json.dumps(answers),
+        "FAKE_LEAK_MARK": MARK,
+        "FAKE_LEAK_ROOTS": json.dumps(roots),
+        **extra,
+    }
+
+
+def test_claudes_own_review_can_read_no_copy_of_codexs_review_or_prompt(
+    review,
+):
+    prompt = review.path / "reviewer-prompt.md"
+    prompt.write_text(prompt.read_text() + f"\n{MARK}\n")
+    cases = json.dumps({"own-review": "error_after_work"})
+    env = first_reviews_env(review)
+    assert review.run(FAKE_CLAUDE_CASES=cases, **env).returncode == 4
+    # The resend comes after Codex's review was accepted.
+    assert review.step("run:codex-review")["status"] == "done"
+    result = review.run("--retry-uncertain", **env)
+    assert result.returncode == 0, result.stderr
+    home = (review.repo.tmp / "codex-home").resolve()
+    assert MARK in (home / "sessions/rollout.jsonl").read_text()
+    assert MARK in review.transcript()
+    paths = [
+        (review.path / "runs").resolve(),
+        (review.path / "transcript.md").resolve(),
+        home,
+        prompt.resolve(),
+    ]
+    first, resent = own_calls(review)
+    assert resent["prompt"].startswith(resend_note())
+    for call in (first, resent):
+        assert call["leaks"] == {"readable": [], "in_prompt": False}
+        denied = call["settings"]["sandbox"]["filesystem"]["denyRead"]
+        rules = call["settings"]["permissions"]["deny"]
+        for path in paths:
+            assert str(path) in denied
+            folder = "/**" if path.is_dir() else ""
+            assert f"Read(/{path}{folder})" in rules
+        assert readable(call, review.path / "claude-handoff.md")
+    rebuttal = claude_call(review, "claude-rebuttal")
+    later = rebuttal["settings"]["sandbox"]["filesystem"]["denyRead"]
+    for path in (paths[0], paths[1], paths[3]):
+        assert str(path) not in later
+    assert rebuttal["leaks"]["readable"]
+
+
+def test_a_spec_reviews_own_review_reads_the_spec_but_not_codexs_copies(
+    spec_review,
+):
+    assert spec_review.run().returncode == 0
+    (own,) = own_calls(spec_review)
+    spec = Path(
+        json.loads((spec_review.path / "state.json").read_text())["spec"]
+    )
+    for path in (
+        spec,
+        spec_review.path / "spec-reviewed.md",
+        spec_review.path / "claude-handoff.md",
+    ):
+        assert readable(own, path)
+    for path in ("runs/02-step-2-codex-review", "transcript.md"):
+        assert not readable(own, spec_review.path / path)
+    assert not readable(own, spec_review.path / "reviewer-prompt.md")
+
+
+def test_a_tracked_edit_during_both_calls_rejects_both(review):
+    result = review.run(
+        FAKE_CODEX_CASES=json.dumps({"codex-review": "edit_tracked"}),
+        FAKE_CODEX_SLEEPS=json.dumps({"codex-review": 1}),
+        FAKE_CLAUDE_SLEEPS=json.dumps({"own-review": 1.5}),
+    )
+    assert result.returncode == 3, result.stderr
+    assert "Restore the tree before any retry." in result.stderr
+    text = review.transcript()
+    assert "## Step 2 — Codex review (FAILED)" in text
+    assert f"## {OWN} (FAILED)" in text
+    assert text.count("Restore the tree before any retry.") == 2
+    assert not any("rebuttal" in c["argv"][-1] for c in review.calls("claude"))
+
+
+def test_an_edit_after_codex_finished_rejects_only_claudes_review(
+    repo, review
+):
+    result = review.run(
+        FAKE_CLAUDE_CASES=json.dumps({"own-review": "edit_tracked_late"}),
+        FAKE_CLAUDE_SLEEPS=json.dumps({"own-review": 1}),
+    )
+    assert result.returncode == 3, result.stderr
+    text = review.transcript()
+    assert "## Step 2 — Codex review\n" in text
+    assert "## Step 2 — Codex review (FAILED)" not in text
+    assert f"## {OWN} (FAILED)" in text
+    repo.git("checkout", "--", "a.txt")
+    result = review.run()
+    assert result.returncode == 0, result.stderr
+    assert len(review.calls("codex")) == 2  # the review isn't resent
+
+
+def test_a_tree_problem_before_the_resend_starts_neither_call(repo, review):
+    cases = {
+        "FAKE_CODEX_CASES": json.dumps({"codex-review": "exit"}),
+        "FAKE_CLAUDE_CASES": json.dumps({"own-review": "startup_fail"}),
+    }
+    assert review.run(**cases).returncode == 3
+    runs = sorted((review.path / "runs").iterdir())
+    before = review.counts()
+    (repo.path / "a.txt").write_text("edited\n")
+    result = review.run()
+    assert result.returncode == 1
+    assert "stash them to keep this review" in result.stderr
+    assert review.counts() == before
+    assert sorted((review.path / "runs").iterdir()) == runs
+    repo.git("checkout", "--", "a.txt")
+    result = review.run()
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_spec_reviews_rejection_says_to_restore_only_the_listed_files(
+    spec_review,
+):
+    result = spec_review.run(
+        FAKE_CODEX_CASES=json.dumps({"codex-review": "edit_tracked"})
+    )
+    assert result.returncode == 3, result.stderr
+    text = spec_review.transcript()
+    line = (
+        "Restore only the tracked files listed above before any retry, not "
+        "the spec."
+    )
+    assert line in text and line in result.stderr
+    assert "Restore the tree before any retry." not in text
+
+
+def test_a_spec_changed_during_both_calls_rejects_both(spec_review):
+    spec = Path(
+        json.loads((spec_review.path / "state.json").read_text())["spec"]
+    )
+    result = spec_review.run(
+        FAKE_CLAUDE_CASES=json.dumps({"own-review": "edit_spec"}),
+        FAKE_SPEC=str(spec),
+        FAKE_CODEX_SLEEPS=json.dumps({"codex-review": 1}),
+    )
+    assert result.returncode == 3, result.stderr
+    assert "The spec has changed since the review started" in result.stderr
+    text = spec_review.transcript()
+    assert "## Step 2 — Codex review (FAILED)" in text
+    assert f"## {OWN} (FAILED)" in text
+
+
+def test_a_changed_spec_says_to_restore_the_tree_even_with_other_files(
+    spec_review,
+):
+    spec = Path(
+        json.loads((spec_review.path / "state.json").read_text())["spec"]
+    )
+    result = spec_review.run(
+        FAKE_CLAUDE_CASES=json.dumps({"own-review": "edit_spec"}),
+        FAKE_SPEC=str(spec),
+        FAKE_CODEX_CASES=json.dumps({"codex-review": "edit_tracked"}),
+        FAKE_CODEX_SLEEPS=json.dumps({"codex-review": 1}),
+    )
+    assert result.returncode == 3, result.stderr
+    text = spec_review.transcript()
+    failed = text.split("## Step 2 — Codex review (FAILED)", 1)[1]
+    failed = failed.split("\n## ", 1)[0]
+    copy_back = f"To keep this review, copy that file back to `{spec}`."
+    for shown in (result.stderr, failed):
+        assert copy_back in shown
+        assert cli.TRACKED_CHANGED in shown
+        assert "Restore the tree before any retry." in shown
+        assert "Restore only the tracked files" not in shown
+
+
+# --- a first review that ends badly, and recovering both ---------------------
+
+KEPT_CLAUDE = (
+    "Claude's own review finished and is kept, so a retry sends only "
+    "Codex's review."
+)
+KEPT_CODEX = (
+    "Codex's review finished and is kept, so a retry sends only Claude's "
+    "own review."
+)
+
+
+def codex_reviews(review) -> list[dict]:
+    return [
+        c
+        for c in review.calls("codex")
+        if "codex-review" in c["argv"][c["argv"].index("-o") + 1]
+    ]
+
+
+def both_pids(review, besides: tuple = ()) -> tuple[int, int]:
+    """The processes of both first reviews, once both are recorded and
+    aren't among besides."""
+
+    def found():
+        pids = tuple(review.step(k).get("pid") for k in (CODEX, OWN_STEP))
+        return pids if all(p and p not in besides for p in pids) else None
+
+    return wait_for(found)
+
+
+CODEX, OWN_STEP = "run:codex-review", "run:own-review"
+
+
+@pytest.mark.parametrize(
+    "who, case, code",
+    [
+        ("codex", "exit", 3),
+        ("codex", "incomplete", 4),
+        ("claude", "startup_fail", 3),
+        ("claude", "error_after_work", 4),
+    ],
+)
+def test_one_first_review_ending_badly_keeps_the_other(
+    review, who, case, code
+):
+    if who == "codex":
+        env = {"FAKE_CODEX_CASES": json.dumps({"codex-review": case})}
+    else:
+        env = {"FAKE_CLAUDE_CASES": json.dumps({"own-review": case})}
+    result = review.run(**env)
+    assert result.returncode == code, result.stderr
+    kept = KEPT_CLAUDE if who == "codex" else KEPT_CODEX
+    assert result.stderr.rstrip("\n").endswith(kept)
+    other = OWN_STEP if who == "codex" else CODEX
+    assert review.step(other)["status"] == "done"
+    result = review.run(*(["--retry-uncertain"] if code == 4 else []))
+    assert result.returncode == 0, result.stderr
+    sent = {
+        "codex": len(codex_reviews(review)),
+        "claude": len(own_calls(review)),
+    }
+    assert sent == (
+        {"codex": 2, "claude": 1}
+        if who == "codex"
+        else {"codex": 1, "claude": 2}
+    )
+
+
+@pytest.mark.parametrize(
+    "codex_case, claude_case, code",
+    [
+        ("exit", "startup_fail", 3),
+        ("exit", "error_after_work", 4),
+        ("incomplete", "startup_fail", 4),
+    ],
+)
+def test_both_first_reviews_ending_badly_are_both_named(
+    review, codex_case, claude_case, code
+):
+    result = review.run(
+        FAKE_CODEX_CASES=json.dumps({"codex-review": codex_case}),
+        FAKE_CLAUDE_CASES=json.dumps({"own-review": claude_case}),
+    )
+    assert result.returncode == code, result.stderr
+    named = [
+        re.search(rf"{who} call (failed|is uncertain)", result.stderr)
+        for who in ("Codex", "Claude")
+    ]
+    assert all(named) and named[0].start() < named[1].start()
+    assert "finished and is kept" not in result.stderr
+
+
+def test_both_reviewers_left_running_by_a_dead_runner_are_waited_for(review):
+    sleeps = {
+        "FAKE_CODEX_SLEEPS": json.dumps({"codex-review": 2}),
+        "FAKE_CLAUDE_SLEEPS": json.dumps({"own-review": 4}),
+    }
+    runner = review.background(**sleeps)
+    both_pids(review)
+    kill(runner.pid)
+    runner.wait()
+    result = review.run(**sleeps)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("from an earlier run; waiting for it") == 2
+    assert len(codex_reviews(review)) == 1 and len(own_calls(review)) == 1
+    assert review.headings() == HEADINGS
+
+
+def test_a_stop_signal_during_the_first_reviews_kills_both(
+    review, process_gone
+):
+    sleeps = {
+        "FAKE_CODEX_SLEEPS": json.dumps({"codex-review": 30}),
+        "FAKE_CLAUDE_SLEEPS": json.dumps({"own-review": 30}),
+    }
+    runner = review.background(**sleeps)
+    killed = both_pids(review)
+    runner.send_signal(signal.SIGTERM)
+    _, stderr = runner.communicate(timeout=15)
+    assert runner.returncode == 4, stderr
+    assert "Traceback" not in stderr
+    assert all(process_gone(pid) for pid in killed)
+    assert not (review.path / "run.lock").exists()
+    text = review.transcript()
+    assert "## Step 2 — Codex review (UNCERTAIN)" in text
+    assert f"## {OWN} (UNCERTAIN)" in text
+    before = review.counts()
+    assert review.run().returncode == 4
+    assert review.counts() == before
+    quick = {
+        "FAKE_CODEX_SLEEPS": json.dumps({"codex-review": 2}),
+        "FAKE_CLAUDE_SLEEPS": json.dumps({"own-review": 2}),
+    }
+    retry = review.background("--retry-uncertain", **quick)
+    from xreview import procs
+
+    pids = both_pids(review, besides=killed)
+    starts = [review.step(k)["started"] for k in (CODEX, OWN_STEP)]
+    assert all(procs.alive(p, s) for p, s in zip(pids, starts))
+    assert retry.wait(timeout=60) == 0
+    assert review.headings()[-5:-3] == [
+        "Step 2 — Codex review (attempt 2)",
+        OWN,
+    ]
+
+
+def test_a_plain_rerun_keeps_an_answer_while_the_other_has_none(
+    review, process_gone
+):
+    sleeps = {
+        "FAKE_CODEX_SLEEPS": json.dumps({"codex-review": 30}),
+        "FAKE_CLAUDE_SLEEPS": json.dumps({"own-review": 2}),
+    }
+    runner = review.background(**sleeps)
+    codex, claude = both_pids(review)
+    kill(runner.pid)
+    runner.wait()
+    kill(codex)
+    assert process_gone(codex) and process_gone(claude, wait=15)
+    before = review.counts()
+    result = review.run()
+    assert result.returncode == 4, result.stderr
+    assert result.stderr.rstrip("\n").endswith(KEPT_CLAUDE)
+    assert review.step(OWN_STEP)["status"] == "done"
+    assert review.step(OWN_STEP)["held"] is True
+    assert review.counts() == before
+
+
+def test_with_one_earlier_reviewer_still_running_the_other_is_resent_after(
+    review, process_gone
+):
+    runner = review.background(
+        FAKE_CODEX_SLEEPS=json.dumps({"codex-review": 4}),
+        FAKE_CLAUDE_SLEEPS=json.dumps({"own-review": 30}),
+    )
+    _, claude = both_pids(review)
+    wait_for(lambda: own_calls(review))  # it has logged its call
+    kill(runner.pid)
+    runner.wait()
+    kill(claude)
+    assert process_gone(claude)
+    result = review.run("--retry-uncertain")
+    assert result.returncode == 0, result.stderr
+    assert (
+        "Codex is still working on Step 2 — Codex review from an earlier run"
+        in result.stderr
+    )
+    assert len(codex_reviews(review)) == 1 and len(own_calls(review)) == 2
+    assert review.step(OWN_STEP)["began"] >= review.step(CODEX)["ended"]
+
+
+def test_a_crash_before_claudes_own_review_starts_leaves_it_uncertain(review):
+    prompt = review.path / "reviewer-prompt.md"
+    prompt.write_text(prompt.read_text() + f"\n{MARK}\n")
+    env = first_reviews_env(
+        review, FAKE_CODEX_SLEEPS=json.dumps({"codex-review": 2})
+    )
+    crash = {"XREVIEW_TEST_CRASH": "run:own-review:before"}
+    assert review.run(**crash, **env).returncode == 137
+    assert own_calls(review) == []
+    unsent = review.step(OWN_STEP)["session"]
+    result = review.run(**env)
+    assert result.returncode == 4, result.stderr
+    assert "from an earlier run; waiting for it to finish" in result.stderr
+    assert result.stderr.rstrip("\n").endswith(KEPT_CODEX)
+    result = review.run("--retry-uncertain", **env)
+    assert result.returncode == 0, result.stderr
+    (own,) = own_calls(review)
+    assert own["new"] and own["session"] != unsent
+    assert own["prompt"].startswith(resend_note())
+    assert own["leaks"] == {"readable": [], "in_prompt": False}
+    rebuttal = claude_call(review, "claude-rebuttal")
+    assert rebuttal["session"] == own["session"] and not rebuttal["new"]
+    assert len(codex_reviews(review)) == 1
+
+
+def test_a_stop_while_waiting_for_earlier_reviewers_kills_both(
+    review, process_gone
+):
+    sleeps = {
+        "FAKE_CODEX_SLEEPS": json.dumps({"codex-review": 30}),
+        "FAKE_CLAUDE_SLEEPS": json.dumps({"own-review": 30}),
+    }
+    runner = review.background(**sleeps)
+    left = both_pids(review)
+    kill(runner.pid)
+    runner.wait()
+    log = review.repo.tmp / "rerun-stderr.txt"
+    with log.open("w") as err:
+        rerun = subprocess.Popen(
+            [str(XREVIEW), "run", review.name],
+            cwd=review.repo.path,
+            env=review.env(**sleeps),
+            stdout=subprocess.DEVNULL,
+            stderr=err,
+        )
+    wait_for(lambda: "waiting for it to finish" in log.read_text())
+    time.sleep(0.5)
+    rerun.send_signal(signal.SIGTERM)
+    assert rerun.wait(timeout=20) == 4
+    stderr = log.read_text()
+    assert "Traceback" not in stderr
+    assert all(process_gone(pid) for pid in left)
+    assert review.step(CODEX)["status"] == review.step(OWN_STEP)["status"]
+    assert review.step(CODEX)["status"] == "uncertain"
+    assert stderr.count("while waiting for") == 2
+
+
+# --- a review an earlier version left mid-Step 3 -----------------------------
+
+OLD_SESSION = "44444444-4444-4444-8444-444444444444"
+
+
+def orphan(seconds: float) -> tuple[int, str]:
+    """A process that isn't this test's child, as a reviewer left by an
+    earlier runner isn't, so it's reaped when it exits."""
+    from xreview import procs
+
+    launcher = (
+        "import subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, '-c', "
+        f"'import time; time.sleep({seconds})'], start_new_session=True, "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        "print(p.pid)"
+    )
+    import sys
+
+    out = subprocess.run(
+        [sys.executable, "-c", launcher], capture_output=True, text=True
+    )
+    pid = int(out.stdout)
+    return pid, procs.identity(pid)
+
+
+def as_earlier_version(review) -> dict:
+    """The review's run state as 0.4.0 left it once Codex's Step 2 review
+    was done: no own review."""
+    cases = json.dumps({"own-review": "startup_fail"})
+    assert review.run(FAKE_CLAUDE_CASES=cases).returncode == 3
+    st = review.run_state()
+    own = st["steps"].pop("run:own-review")
+    shutil.rmtree(review.path / own["run"])
+    text = re.sub(
+        rf"## {OWN} \(FAILED\)\n.*?\n---\n\n",
+        "",
+        review.transcript(),
+        flags=re.S,
+    )
+    (review.path / "transcript.md").write_text(text)
+    st.update(claude_session=None, claude_started=False)
+    review.claude_log.unlink()  # the failed own review isn't 0.4.0's
+    return st
+
+
+def old_first_turn(review, st: dict, status: str, **fields) -> dict:
+    run = review.path / "runs" / "03-claude-rebuttal"
+    run.mkdir()
+    st["steps"]["run:rebuttal"] = {
+        "key": "run:rebuttal",
+        "status": status,
+        "run": "runs/03-claude-rebuttal",
+        "began": time.time(),
+        "pid": None,
+        "started": None,
+        "provider": "claude",
+        "label": "Step 3 — Claude rebuttal",
+        "out": "messages/03-rebuttal.md",
+        "heading": None,
+        "session": OLD_SESSION,
+        "first": True,
+        **fields,
+    }
+    st["claude_session"] = OLD_SESSION
+    (review.path / "run-state.json").write_text(json.dumps(st))
+    return st["steps"]["run:rebuttal"]
+
+
+@pytest.mark.parametrize("left", ["running", "finished", "uncertain"])
+def test_an_unfinished_first_turn_from_an_earlier_version_is_set_aside(
+    review, left, process_gone
+):
+    st = as_earlier_version(review)
+    reviews = len(codex_reviews(review))
+    fields = {}
+    if left == "running":
+        fields["pid"], fields["started"] = orphan(3)
+    rec = old_first_turn(
+        review,
+        st,
+        "uncertain" if left == "uncertain" else "launched",
+        **fields,
+    )
+    if left == "finished":
+        events = [
+            {"type": "system", "subtype": "init", "session_id": OLD_SESSION},
+            {
+                "type": "assistant",
+                "message": {"content": [{"type": "text", "text": "OLD"}]},
+            },
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "result": "OLD-ANSWER",
+                "session_id": OLD_SESSION,
+            },
+        ]
+        (review.path / rec["run"] / "events.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in events)
+        )
+    messages = review.path / "messages"
+    for name in ("03-rebuttal.md", "03-rebuttal.md.tmp"):
+        (messages / name).write_text(MARK)
+    result = review.run(**first_reviews_env(review))
+    assert result.returncode == 0, result.stderr
+    if left == "running":
+        assert (
+            "Claude is still working on Step 3 — Claude rebuttal from an "
+            "earlier run; waiting for it to finish." in result.stderr
+        )
+        assert process_gone(fields["pid"], wait=1)
+    text = review.transcript()
+    assert (
+        "## Step 3 — Claude rebuttal — set aside\n_" in text
+        and "Claude's first turn started on an earlier version of xreview and "
+        "hadn't finished, so it was set aside unused. Claude starts again in "
+        "a new session, with its own review first."
+        in text
+    )
+    assert "OLD-ANSWER" not in text
+    (own,) = own_calls(review)
+    assert own["new"] and own["session"] != OLD_SESSION
+    assert own["leaks"]["readable"] == []
+    for name in ("03-rebuttal.md", "03-rebuttal.md.tmp"):
+        assert (review.path / rec["run"] / name).read_text() == MARK
+    assert own["prompt"] == first_turn(review)
+    rebuttal = claude_call(review, "claude-rebuttal")
+    assert rebuttal["session"] == own["session"] and not rebuttal["new"]
+    state = json.loads((review.path / "state.json").read_text())
+    step3 = cli.fill(cli.read_template("code/step3-claude-rebuttal"), state)
+    assert rebuttal["prompt"] == step3.rstrip("\n") + "\n\nFAKE-CODEX-REVIEW\n"
+    assert (
+        review.path / "messages/03-rebuttal.md"
+    ).read_text() == "FAKE-REBUTTAL"
+    assert len(codex_reviews(review)) == reviews
+    assert review.run_state()["set_aside"][0]["session"] == OLD_SESSION
+
+
+def test_a_finished_rebuttal_from_an_earlier_version_goes_on_to_step_4(review):
+    st = as_earlier_version(review)
+    old_first_turn(review, st, "done", ended=time.time())
+    (review.path / "messages/03-rebuttal.md").write_text("OLD-REBUTTAL")
+    st["claude_started"] = True
+    (review.path / "run-state.json").write_text(json.dumps(st))
+    result = review.run()
+    assert result.returncode == 0, result.stderr
+    assert own_calls(review) == []
+    state = json.loads((review.path / "state.json").read_text())
+    response = review.calls("codex")[-1]
+    assert response["stdin"] == cli.compose(
+        ["code/step4-reviewer-response"], state, "OLD-REBUTTAL"
+    )
+    plan = claude_call(review, "claude-plan")
+    assert plan["session"] == OLD_SESSION and not plan["new"]
+    assert "set aside" not in review.transcript()
+
+
+def test_with_only_codexs_review_done_the_own_review_runs_alone(review):
+    st = as_earlier_version(review)
+    (review.path / "run-state.json").write_text(json.dumps(st))
+    reviews = len(codex_reviews(review))
+    result = review.run()
+    assert result.returncode == 0, result.stderr
+    assert len(codex_reviews(review)) == reviews
+    (own,) = own_calls(review)
+    assert own["new"] and own["prompt"] == first_turn(review)
+    assert review.headings()[-4:-1] == [
+        OWN,
+        "Step 3 — Claude rebuttal — sent to Codex",
+        "Step 4 — Codex response",
+    ]
